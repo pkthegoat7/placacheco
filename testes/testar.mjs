@@ -1,65 +1,26 @@
-// Testes da versão local (só dados fictícios). Rodar:  app\node.exe --test testes\testar.mjs
-// Usam pastas temporárias e uma nuvem simulada; nunca tocam a pasta de dados real nem a nuvem real.
+// Testes do CRM Placas Kanban (só dados fictícios). Rodar:  app\node.exe --test testes\testar.mjs
+// Usam pastas temporárias, sem WhatsApp; nunca tocam a pasta de dados real.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import crypto from 'node:crypto';
+import http from 'node:http';
 import { spawn } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
 import * as B from '../app/banco.mjs';
-import * as M from '../app/migracao.mjs';
 import * as BK from '../app/backup.mjs';
 import * as S from '../app/seguranca.mjs';
+import * as P from '../app/pedidos.mjs';
 import '../app/public/detecta-placa.js';
-import { dadosFicticios, iniciarNuvem } from './nuvem-simulada.mjs';
 
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
-const BASE = process.env.CRM_TESTE_TMP || path.join(os.tmpdir(), 'crm-testes');
+const BASE = process.env.CRM_TESTE_TMP || path.join(os.tmpdir(), 'crm-kanban-testes');
 fs.mkdirSync(BASE, { recursive: true });
 let nPasta = 0;
 function pastaNova(nome) { const p = path.join(BASE, `${nome}-${process.pid}-${++nPasta}`); fs.rmSync(p, { recursive: true, force: true }); fs.mkdirSync(p, { recursive: true }); return p; }
-const hashArq = (a) => crypto.createHash('sha256').update(fs.readFileSync(a)).digest('hex');
-const detectar = (db, novas) => {
-  const docs = [];
-  for (const n of novas) for (const a of globalThis.acharPlacas(n.texto)) docs.push({ id: 'auto-' + a.placa, doc: { placa: a.placa, etapa: 'recebida', jid: n.jid, automatica: true } });
-  return docs;
-};
-
-/* Pasta de dados como a versão antiga deixava (local.db com fila, sessao.json, backups .json.gz) */
-function pastaAntiga(nome, { nuvem, fila = [], filaErros = [], backup = null, semSessao = false } = {}) {
-  const DATA = pastaNova(nome);
-  if (!semSessao) fs.writeFileSync(path.join(DATA, 'sessao.json'), JSON.stringify({ 'crm-placas': JSON.stringify(nuvem.sessaoInicial()) }));
-  const L = new DatabaseSync(path.join(DATA, 'local.db'));
-  L.exec(`CREATE TABLE lid_pn (lid TEXT PRIMARY KEY, pn TEXT NOT NULL);
-    CREATE TABLE contatos (jid TEXT PRIMARY KEY, nome TEXT NOT NULL, forte INTEGER NOT NULL);
-    CREATE TABLE fila (seq INTEGER PRIMARY KEY AUTOINCREMENT, empresa TEXT NOT NULL, tipo TEXT NOT NULL, dados TEXT NOT NULL);
-    CREATE TABLE fila_erros (seq INTEGER PRIMARY KEY, empresa TEXT NOT NULL, tipo TEXT NOT NULL, dados TEXT NOT NULL, erro TEXT NOT NULL, ts INTEGER NOT NULL);
-    INSERT INTO lid_pn VALUES ('999@lid', '5511700000001@s.whatsapp.net');
-    INSERT INTO contatos VALUES ('5511900000002@s.whatsapp.net', 'Contato Dois', 1);`);
-  for (const f of fila) L.prepare('INSERT INTO fila (empresa, tipo, dados) VALUES (?, ?, ?)').run(f.empresa || 'emp-1', f.tipo, typeof f.dados === 'string' ? f.dados : JSON.stringify(f.dados));
-  let s = 1;
-  for (const f of filaErros) L.prepare('INSERT INTO fila_erros VALUES (?, ?, ?, ?, ?, ?)').run(1000 + s++, f.empresa || 'emp-1', f.tipo, JSON.stringify(f.dados), 'recusado pela nuvem', Date.now());
-  L.close();
-  if (backup) { fs.mkdirSync(path.join(DATA, 'backups')); fs.writeFileSync(path.join(DATA, 'backups', 'automatico-2026-11-23.json.gz'), zlib.gzipSync(JSON.stringify(backup))); }
-  return DATA;
-}
-const FILA_PADRAO = [
-  // mensagem nova com placa, uma repetida da nuvem, e a mesma nova duas vezes em linhas diferentes
-  { tipo: 'reg', dados: { msgs: [
-    { jid: '5511900000002@s.whatsapp.net', id: 'NOVA1', de_mim: false, ts: 1800000000, texto: 'minha placa é ABC1D23', midia_tipo: null, midia: null, notificar: true },
-    { jid: '5511700000001@s.whatsapp.net', id: 'M000000', de_mim: true, ts: 1700000000, texto: 'repetida', midia_tipo: null, midia: null, notificar: false }
-  ], chats: [{ jid: '5511900000002@s.whatsapp.net', nome: 'Contato Dois', forte: true, telefone: '+5511900000002' }] } },
-  { tipo: 'reg', dados: { msgs: [{ jid: '5511900000002@s.whatsapp.net', id: 'NOVA1', de_mim: false, ts: 1800000000, texto: 'minha placa é ABC1D23', notificar: true }], chats: [] } },
-  { tipo: 'mover', dados: { de: '5511700000001@s.whatsapp.net', para: '999@lid', telefone: '+5511700000001' } },
-  { tipo: 'editar', dados: { jid: '5511900000003@s.whatsapp.net', id: 'M000003', texto: 'editada (editada)' } },
-  { tipo: 'log', dados: { acao: 'mensagem_enviada', alvo: 'Fulano', detalhes: { texto: 'oi' } } },
-  { tipo: 'reg', empresa: 'emp-OUTRA', dados: { msgs: [] } },
-  { tipo: 'reg', dados: { msgs: [{ jid: 'x@s.whatsapp.net', texto: 'sem id' }] } }
-];
 
 /* ---------- Regras do banco (as mesmas das funções da nuvem) ---------- */
 test('registrar_mensagens: deduplica, conta não lidas, desarquiva, mídia depois e datas', () => {
@@ -141,117 +102,74 @@ test('senha: hash scrypt, limite de tentativas e recuperação sem apagar dados'
   assert.equal(B.listaPlacas(db).length, 1);
 });
 
-/* ---------- Migração ---------- */
-async function comNuvem(fn, opcoes) {
-  const nuvem = await iniciarNuvem({ dados: dadosFicticios(opcoes) });
-  try { return await fn(nuvem); } finally { await nuvem.fechar(); }
-}
-const config = (nuvem) => ({ supabaseUrl: nuvem.url, supabaseKey: 'chave-publica-teste' });
+/* ---------- Pedidos ---------- */
+const quem = { email: '', nome: 'Você' };
+const daColuna = (db, coluna) => P.lista(db).pedidos.filter((p) => p.coluna === coluna).map((p) => [p.placa, p.ordem]);
 
-test('migração completa: contagens, fila pendente, fila_erros, duplicadas e só leitura na nuvem', () => comNuvem(async (nuvem) => {
-  const DATA = pastaAntiga('mig-ok', { nuvem, fila: FILA_PADRAO, filaErros: [{ tipo: 'log', dados: { acao: 'saiu', alvo: '' } }] });
-  const hLocal = hashArq(path.join(DATA, 'local.db'));
-  nuvem.estado.falhas.expirarNoPedido = 12; // o acesso vence no meio da cópia: renova e continua
-  nuvem.estado.falhas.quedaUmaVez = 2; // uma queda passageira: repete o pedido e continua
-  const r = await M.migrarDaNuvem({ DATA, config: config(nuvem), detectar });
-  assert.deepEqual(nuvem.estado.escritas, [], 'nenhuma escrita na nuvem');
-  assert.equal(hashArq(path.join(DATA, 'local.db')), hLocal, 'local.db antigo intocado');
-  assert.ok(fs.existsSync(path.join(r.pastaCopia, 'local.db')) && fs.existsSync(path.join(r.pastaCopia, 'sessao.json')), 'cópia de segurança antes de começar');
-  const db = new DatabaseSync(path.join(DATA, M.ARQ_BANCO), { readOnly: true });
-  const n = (t, w = '') => db.prepare(`SELECT COUNT(*) n FROM ${t} ${w}`).get().n;
-  assert.equal(n('placas'), 30 + 1, '30 da nuvem + 1 placa achada na mensagem da fila (sem a da outra empresa)');
-  assert.ok(db.prepare("SELECT 1 FROM placas WHERE id = 'auto-ABC1D23'").get());
-  assert.equal(n('chats'), 1100, 'mover troca uma conversa pela outra (999@lid); nenhuma conversa nova');
-  assert.equal(n('chats', "WHERE jid = '999@lid'"), 1);
-  assert.equal(n('atividades'), 15 + 4, '15 da nuvem + mensagem_enviada + placa_auto + placa_editada (mover) + item recuperado de fila_erros');
-  assert.equal(n('mensagens'), 2300 + 1, 'só a mensagem nova; repetidas não duplicam');
-  assert.equal(n('mensagens', "WHERE jid = '999@lid'"), 2300 / 50, 'mensagens movidas para o lid');
-  assert.equal(db.prepare("SELECT texto FROM mensagens WHERE id = 'M000003'").get().texto, 'editada (editada)');
-  assert.equal(db.prepare("SELECT nao_lidas FROM chats WHERE jid = '5511900000002@s.whatsapp.net'").get().nao_lidas, 2 + 1, 'mensagem repetida em duas linhas da fila conta uma vez');
-  assert.equal(db.prepare("SELECT texto FROM mensagens WHERE id = 'ID\"com,aspas'").get().texto, 'mensagem 7');
-  assert.equal(db.prepare("SELECT texto FROM mensagens WHERE id = 'M000003'").get().texto.length > 0, true);
-  assert.equal(n('atividades', "WHERE acao = 'mensagem_enviada'"), 1);
-  assert.equal(n('atividades') >= 15, true);
-  assert.equal(n('fila_erros', "WHERE origem = 'fila-local'"), 2, 'item de outra empresa e item com defeito guardados, não perdidos');
-  assert.equal(db.prepare("SELECT situacao FROM fila_erros WHERE origem = 'nuvem-recusou'").get().situacao, 'aplicado');
-  assert.equal(db.prepare("SELECT valor FROM meta WHERE chave = 'modo'").get().valor, 'local');
-  assert.equal(n('lid_pn'), 1); assert.equal(n('contatos'), 1);
-  db.close();
-  assert.ok(!fs.existsSync(path.join(DATA, M.ARQ_BANCO + '.migrando')));
-  const sess = JSON.parse(JSON.parse(fs.readFileSync(path.join(DATA, 'sessao.json'), 'utf8'))['crm-placas']);
-  assert.notEqual(sess.refresh_token, 'rt-inicial', 'código de renovação novo foi guardado');
-  assert.equal(r.tabelas.mensagens.nuvem, 2300);
-}));
-
-test('falha no meio (queda de conexão): nada muda; depois retoma do zero e completa', () => comNuvem(async (nuvem) => {
-  const DATA = pastaAntiga('mig-queda', { nuvem, fila: FILA_PADRAO });
-  const hLocal = hashArq(path.join(DATA, 'local.db'));
-  nuvem.estado.falhas.quedaEm = 3;
-  await assert.rejects(M.migrarDaNuvem({ DATA, config: config(nuvem), detectar }), (e) => e.tipo === 'rede');
-  assert.ok(!fs.existsSync(path.join(DATA, M.ARQ_BANCO)), 'não ativou');
-  assert.ok(!fs.existsSync(path.join(DATA, M.ARQ_BANCO + '.migrando')), 'temporário apagado');
-  assert.equal(hashArq(path.join(DATA, 'local.db')), hLocal);
-  // "desligou o PC no meio": sobra um temporário pela metade
-  fs.writeFileSync(path.join(DATA, M.ARQ_BANCO + '.migrando'), 'lixo pela metade');
-  nuvem.estado.falhas = {};
-  await M.migrarDaNuvem({ DATA, config: config(nuvem), detectar });
-  const db = new DatabaseSync(path.join(DATA, M.ARQ_BANCO), { readOnly: true });
-  assert.equal(db.prepare('SELECT COUNT(*) n FROM mensagens').get().n, 2301);
-  db.close();
-}));
-
-test('contagem divergente: não ativa e explica', () => comNuvem(async (nuvem) => {
-  const DATA = pastaAntiga('mig-cont', { nuvem });
-  nuvem.estado.falhas.contagemErrada = 'chats';
-  await assert.rejects(M.migrarDaNuvem({ DATA, config: config(nuvem), detectar }), (e) => e.tipo === 'contagem' && /conversas/.test(e.message));
-  assert.ok(!fs.existsSync(path.join(DATA, M.ARQ_BANCO)));
-}));
-
-test('sessão expirada: pede e-mail e senha; senha errada não muda nada; certa completa', () => comNuvem(async (nuvem) => {
-  const DATA = pastaAntiga('mig-sess', { nuvem });
-  nuvem.estado.falhas.refreshInvalido = true;
-  await assert.rejects(M.migrarDaNuvem({ DATA, config: config(nuvem), detectar }), (e) => e.tipo === 'sessao');
-  await assert.rejects(M.migrarDaNuvem({ DATA, config: config(nuvem), detectar, email: 'dono@exemplo.test', senha: 'errada' }), (e) => e.tipo === 'sessao' && /incorretos/.test(e.message));
-  assert.ok(!fs.existsSync(path.join(DATA, M.ARQ_BANCO)));
-  await M.migrarDaNuvem({ DATA, config: config(nuvem), detectar, email: 'DONO@exemplo.test ', senha: 'senha-antiga' });
-  assert.ok(fs.existsSync(path.join(DATA, M.ARQ_BANCO)));
-}));
-
-test('sem internet: erro de rede, nada muda', async () => {
-  const nuvem = await iniciarNuvem({ dados: dadosFicticios({ placas: 1, chats: 1, mensagens: 1 }) });
-  const url = nuvem.url; await nuvem.fechar();
-  const DATA = pastaAntiga('mig-off', { nuvem });
-  await assert.rejects(M.migrarDaNuvem({ DATA, config: { supabaseUrl: url, supabaseKey: 'chave-publica-teste' }, detectar }), (e) => e.tipo === 'rede');
-  assert.ok(!fs.existsSync(path.join(DATA, M.ARQ_BANCO)));
+test('pedidos: validação, ordem nas colunas, concluído, totais e exclusão que não apaga', () => {
+  const db = B.abrir(':memory:');
+  const a = P.criar(db, { placa: ' abc-1d23 ', revenda: 'Loja Um', telefone: '31999990000', custo: 5000, pago: 15000, repasse: 2000 }, quem);
+  assert.equal(a.placa, 'ABC1D23'); assert.equal(a.coluna, 'consulta'); assert.equal(a.restricao, 'web'); assert.equal(a.ordem, 0);
+  assert.equal(a.jid, ''); assert.equal(a.concluido_em, null);
+  assert.deepEqual(Object.keys(a).sort(), ['atualizado_em', 'coluna', 'concluido_em', 'criado_em', 'custo', 'id', 'jid', 'obs', 'ordem', 'pago', 'placa', 'repasse', 'restricao', 'revenda', 'telefone'].sort(), 'formato do contrato');
+  const b = P.criar(db, { placa: 'BBB2222', restricao: 'ws', custo: 1000, pago: 3000 }, quem);
+  const c = P.criar(db, { placa: 'CCC3333', revenda: 'loja um', pago: 700 }, quem);
+  assert.equal(b.repasse, null); assert.equal(c.ordem, 2);
+  assert.deepEqual(P.revendas(db), [{ nome: 'loja um', telefone: '31999990000' }], 'mesma revenda não duplica e o telefone fica');
+  for (const ruim of [{}, { placa: '  ' }, { placa: 'AAA1111', custo: 10.5 }, { placa: 'AAA1111', pago: '10' }, { placa: 'AAA1111', pago: -1 }, { placa: 'AAA1111', repasse: 1.2 }, { placa: 'AAA1111', restricao: 'x' }, { placa: 'AAA1111', coluna: 'x' }, { placa: 'AAA1111', jid: 'qualquer' }]) {
+    assert.throws(() => P.criar(db, ruim, quem), P.ErroPedido, JSON.stringify(ruim));
+  }
+  // mover dentro da coluna e entre colunas
+  P.mover(db, { id: c.id, coluna: 'consulta', ordem: 0 }, quem);
+  assert.deepEqual(daColuna(db, 'consulta'), [['CCC3333', 0], ['ABC1D23', 1], ['BBB2222', 2]]);
+  const m = P.mover(db, { id: a.id, coluna: 'concluido', ordem: 0 }, quem);
+  assert.ok(m.concluido_em); assert.equal(m.coluna, 'concluido');
+  assert.deepEqual(daColuna(db, 'consulta'), [['CCC3333', 0], ['BBB2222', 1]]);
+  const m2 = P.mover(db, { id: b.id, coluna: 'concluido', ordem: 99 }, quem);
+  assert.equal(m2.ordem, 1);
+  assert.deepEqual(P.lista(db).totais, { faturado: 18000, lucro: (15000 - 5000 - 2000) + (3000 - 1000), repasse: 2000, concluidos: 2 });
+  // atualizar parcial; sair de concluído limpa a data e tira dos totais
+  const u = P.atualizar(db, { id: a.id, repasse: null, obs: 'ok' }, quem);
+  assert.equal(u.repasse, null); assert.equal(u.pago, 15000); assert.equal(u.concluido_em, m.concluido_em);
+  const v = P.atualizar(db, { id: a.id, coluna: 'pagamento' }, quem);
+  assert.equal(v.concluido_em, null); assert.equal(v.ordem, 0);
+  assert.deepEqual(P.lista(db).totais, { faturado: 3000, lucro: 2000, repasse: 0, concluidos: 1 });
+  assert.throws(() => P.atualizar(db, { id: 'nao-existe', obs: 'x' }, quem), P.ErroPedido);
+  assert.throws(() => P.mover(db, { id: a.id, coluna: 'consulta', ordem: -1 }, quem), P.ErroPedido);
+  // excluir: some da lista, mas a linha continua no banco e no registro
+  assert.equal(P.excluir(db, { id: b.id }, quem), true);
+  assert.equal(P.lista(db).totais.concluidos, 0);
+  assert.ok(db.prepare('SELECT excluido_em FROM pedidos WHERE id = ?').get(b.id).excluido_em);
+  assert.ok(db.prepare("SELECT 1 FROM atividades WHERE acao = 'pedido_excluido' AND alvo = 'BBB2222'").get());
+  assert.throws(() => P.excluir(db, { id: b.id }, quem), P.ErroPedido);
+  assert.equal(B.contagens(db).pedidos, 2);
+  assert.equal(B.conferir(db), '');
+  // a conversa que muda de código leva o pedido junto
+  P.atualizar(db, { id: c.id, jid: '5531999990000@s.whatsapp.net' }, quem);
+  B.moverChat(db, '5531999990000@s.whatsapp.net', '1@lid', '+5531999990000');
+  assert.equal(P.lista(db).pedidos.find((p) => p.id === c.id).jid, '1@lid');
+  // exportar e juntar em outro banco: pedidos (também os excluídos) e revendas voltam
+  const outro = B.abrir(':memory:');
+  B.juntarBackup(outro, JSON.parse(JSON.stringify(B.exportar(db, ''))));
+  assert.deepEqual(P.lista(outro), P.lista(db));
+  assert.deepEqual(P.revendas(outro), P.revendas(db));
+  assert.equal(outro.prepare('SELECT COUNT(*) n FROM pedidos').get().n, 3);
 });
 
-test('registro de atividades ausente na nuvem não impede a migração', () => comNuvem(async (nuvem) => {
-  const DATA = pastaAntiga('mig-atv', { nuvem });
-  nuvem.estado.falhas.atividades404 = true;
-  const r = await M.migrarDaNuvem({ DATA, config: config(nuvem), detectar });
-  assert.equal(r.tabelas.atividades.pulada, true);
-}, { placas: 3, chats: 3, mensagens: 3 }));
-
-test('alternativa sem nuvem: cópia .json.gz deste PC + fila local', () => comNuvem(async (nuvem) => {
-  const d = dadosFicticios({ placas: 5, chats: 60, mensagens: 120 });
-  const backup = { formato: 'crm-placas-backup', versao: 1, empresa: 'Empresa Teste', exportado_em: '2026-11-23T17:54:06.653Z',
-    placas: d.placas.filter((p) => p.empresa_id === 'emp-1').map(({ id, doc, atualizado_em }) => ({ id, doc, atualizado_em })),
-    chats: d.chats.map(({ empresa_id, ...c }) => c), mensagens: d.mensagens.map(({ empresa_id, ...m }) => m) };
-  const DATA = pastaAntiga('mig-bk', { nuvem, fila: FILA_PADRAO, backup });
-  const arq = M.backupsJson(DATA)[0].arquivo;
-  await M.migrarDeBackup({ DATA, arquivo: arq, detectar });
-  const db = new DatabaseSync(path.join(DATA, M.ARQ_BANCO), { readOnly: true });
-  assert.equal(db.prepare('SELECT COUNT(*) n FROM placas').get().n, 6);
-  assert.equal(db.prepare('SELECT COUNT(*) n FROM mensagens').get().n, 121);
-  assert.equal(db.prepare("SELECT valor FROM meta WHERE chave = 'origem'").get().valor, 'backup');
-  db.close();
-}));
+test('número de WhatsApp: DDI 55 e nono dígito', () => {
+  assert.deepEqual(P.numerosPossiveis('(31) 99999-0000'), ['5531999990000', '553199990000']);
+  assert.deepEqual(P.numerosPossiveis('+55 31 9999-0000'), ['553199990000', '5531999990000']);
+  assert.deepEqual(P.numerosPossiveis('031 3333-0000'), ['553133330000']);
+  assert.deepEqual(P.numerosPossiveis('55 99999-0000'), ['5555999990000', '555599990000'], 'DDD 55 sem DDI');
+  assert.deepEqual(P.numerosPossiveis('9999-0000'), []);
+  assert.deepEqual(P.numerosPossiveis(''), []);
+});
 
 /* ---------- Backup e restauração ---------- */
 test('backup .db consistente, rotação, pasta externa indisponível e conferência', () => {
   const DATA = pastaNova('bk');
-  M.criarVazio(DATA);
-  const db = B.abrir(path.join(DATA, M.ARQ_BANCO));
+  B.criarVazio(path.join(DATA, B.ARQ_BANCO));
+  const db = B.abrir(path.join(DATA, B.ARQ_BANCO));
   B.gravarPlacas(db, [{ id: 'p1', doc: { placa: 'BKP0001' } }]);
   for (let i = 0; i < BK.MANTER_AUTOMATICOS + 3; i++) {
     const r = BK.fazerBackup(db, DATA, 'auto');
@@ -278,14 +196,15 @@ test('backup .db consistente, rotação, pasta externa indisponível e conferên
 
 /* ---------- Ponta a ponta: o servidor de verdade, numa porta e pasta de teste ---------- */
 const NODE = process.execPath;
-function iniciarServidor(DATA, porta, cfgArq, extra = {}) {
+function iniciarServidor(DATA, porta, extra = {}) {
   const p = spawn(NODE, ['--disable-warning=ExperimentalWarning', path.join(AQUI, '..', 'app', 'server.mjs')], {
-    env: { ...process.env, CRM_DATA: DATA, CRM_PORT: String(porta), CRM_TESTE: '1', CRM_SEM_WHATSAPP: '1', CRM_CONFIG: cfgArq, ...extra }, stdio: ['ignore', 'pipe', 'pipe']
+    env: { ...process.env, CRM_DATA: DATA, CRM_PORT: String(porta), CRM_TESTE: '1', CRM_SEM_WHATSAPP: '1', ...extra }, stdio: ['pipe', 'pipe', 'pipe']
   });
   let log = ''; p.stdout.on('data', (d) => { log += d; }); p.stderr.on('data', (d) => { log += d; });
   p.log = () => log;
   return p;
 }
+async function fechar(p) { if (p.exitCode !== null || p.signalCode !== null) return; const fim = new Promise((r) => p.once('exit', r)); p.kill(); await fim; }
 async function esperar(fn, ms = 20000) { const fim = Date.now() + ms; for (;;) { try { const r = await fn(); if (r) return r; } catch {} if (Date.now() > fim) throw new Error('tempo esgotado'); await new Promise((r) => setTimeout(r, 150)); } }
 function cliente(porta) {
   let cookie = '';
@@ -296,111 +215,128 @@ function cliente(porta) {
     const tipo = r.headers.get('content-type') || '';
     return { status: r.status, corpo: tipo.includes('json') ? await r.json() : Buffer.from(await r.arrayBuffer()) };
   }
-  return { chamar, sair: () => { cookie = ''; } };
+  // Escuta os eventos ao vivo (como a tela faz).
+  async function eventos() {
+    const parar = new AbortController();
+    const r = await fetch(base + '/api/eventos', { headers: { Cookie: cookie }, signal: parar.signal });
+    let txt = '';
+    (async () => { try { for await (const p of r.body) txt += Buffer.from(p).toString('utf8'); } catch {} })();
+    return { texto: () => txt, parar: () => parar.abort() };
+  }
+  return { chamar, eventos, sair: () => { cookie = ''; } };
 }
+const pedir = (porta, caminho, headers) => new Promise((r, e) => { http.get({ host: '127.0.0.1', port: porta, path: caminho, headers }, (res) => { res.resume(); r(res.statusCode); }).on('error', e); });
 
-test('ponta a ponta: migra sozinho com a sessão salva, senha, placas, backup e restauração', { timeout: 120000 }, () => comNuvem(async (nuvem) => {
-  const DATA = pastaAntiga('e2e', { nuvem, fila: FILA_PADRAO });
-  const cfg = path.join(DATA, '..', 'cfg-e2e-' + process.pid + '.json'); fs.writeFileSync(cfg, JSON.stringify(config(nuvem)));
+test('ponta a ponta: instalação nova, senha, pedidos, eventos, backup e restauração', { timeout: 120000 }, async () => {
+  const DATA = pastaNova('e2e');
   const porta = 35000 + (process.pid % 2000);
-  const srv = iniciarServidor(DATA, porta, cfg);
+  const srv = iniciarServidor(DATA, porta);
+  let srv2;
   try {
     const c = cliente(porta);
     const s = await esperar(async () => { const r = await c.chamar('GET', '/api/sessao'); return r.corpo.estado === 'local' && r.corpo; });
-    assert.equal(s.senhaDefinida, false);
-    assert.equal((await c.chamar('GET', '/api/placas')).status, 401, 'sem senha não vê dados');
+    assert.equal(s.senhaDefinida, false, 'abre direto, sem nuvem');
+    assert.ok(fs.existsSync(path.join(DATA, B.ARQ_BANCO)));
+    assert.match(srv.log(), new RegExp('CRM-PRONTO ' + porta));
+    // proteções do servidor local
+    assert.equal(await pedir(porta, '/api/sessao', { Host: 'outro.site' }), 403);
+    assert.equal((await fetch(`http://127.0.0.1:${porta}/api/senha/criar`, { method: 'POST', headers: { Origin: 'http://outro.site' }, body: '{}' })).status, 403);
+    assert.equal(await pedir(porta, '/'), 200);
+    assert.equal(await pedir(porta, '/detecta-placa.js'), 200);
+    for (const fora of ['/../server.mjs', '/%2e%2e/server.mjs', '/..%2fserver.js', '/server.mjs', '/nao-existe.js']) assert.notEqual(await pedir(porta, fora), 200, fora);
+    for (const url of ['/api/pedidos', '/api/revendas', '/api/whatsapp/resolver?telefone=31999990000']) assert.equal((await c.chamar('GET', url)).status, 401, url);
+    assert.equal((await c.chamar('POST', '/api/pedidos', { placa: 'AAA1111' })).status, 401);
+    // senha
     assert.equal((await c.chamar('POST', '/api/senha/criar', { senha: '12345', confirmar: '12345' })).status, 400);
     assert.equal((await c.chamar('POST', '/api/senha/criar', { senha: 'abc123', confirmar: 'abc124' })).status, 400);
     const cr = await c.chamar('POST', '/api/senha/criar', { senha: 'abc123', confirmar: 'abc123' });
     assert.equal(cr.status, 200); assert.match(cr.corpo.codigo, /^[A-Z2-9]{4}(-[A-Z2-9]{4}){3}$/);
-    assert.equal((await c.chamar('GET', '/api/placas')).corpo.length, 31);
-    // bloquear e entrar de novo
     await c.chamar('POST', '/api/sair', {}); c.sair();
-    assert.equal((await c.chamar('GET', '/api/placas')).status, 401);
+    assert.equal((await c.chamar('GET', '/api/pedidos')).status, 401);
     assert.equal((await c.chamar('POST', '/api/senha/entrar', { senha: 'errada' })).status, 400);
     assert.equal((await c.chamar('POST', '/api/senha/entrar', { senha: 'abc123' })).status, 200);
-    // editar placa, conferir histórico e registro
-    assert.equal((await c.chamar('PATCH', '/api/placas/p0001', { etapa: 'consulta' })).status, 200);
-    const pl = (await c.chamar('GET', '/api/placas')).corpo.find((x) => x.id === 'p0001');
-    assert.equal(pl.etapa, 'consulta'); assert.equal(pl.historico.at(-1).para, 'consulta');
-    assert.ok((await c.chamar('GET', '/api/atividades')).corpo.some((a) => a.acao === 'placa_editada'));
-    assert.equal((await c.chamar('GET', '/api/chats')).corpo.length > 0, true);
-    // backup agora + restaurar .db (troca tudo) + senha atual continua valendo
+
+    // pedidos pelo contrato da API
+    const ev = await c.eventos();
+    assert.deepEqual((await c.chamar('GET', '/api/pedidos')).corpo, { pedidos: [], totais: { faturado: 0, lucro: 0, repasse: 0, concluidos: 0 } });
+    const ruim = await c.chamar('POST', '/api/pedidos', { placa: '' });
+    assert.equal(ruim.status, 400); assert.equal(typeof ruim.corpo.erro, 'string');
+    assert.equal((await c.chamar('POST', '/api/pedidos', Buffer.from('{'), true)).status, 400);
+    const p1 = (await c.chamar('POST', '/api/pedidos', { placa: 'abc1d23', revenda: 'Revenda A', telefone: '31999990000', restricao: 'ws', custo: 4000, pago: 10000, repasse: 1500 })).corpo;
+    assert.equal(p1.placa, 'ABC1D23');
+    await esperar(() => /event: pedidos/.test(ev.texto()), 5000);
+    const p2 = (await c.chamar('POST', '/api/pedidos', { placa: 'DEF4567' })).corpo;
+    assert.equal((await c.chamar('POST', '/api/pedidos/atualizar', { id: p2.id, pago: 2000 })).corpo.pago, 2000);
+    const mv = await c.chamar('POST', '/api/pedidos/mover', { id: p1.id, coluna: 'concluido', ordem: 0 });
+    assert.equal(mv.status, 200); assert.ok(mv.corpo.concluido_em);
+    assert.equal((await c.chamar('POST', '/api/pedidos/mover', { id: p1.id, coluna: 'x', ordem: 0 })).status, 400);
+    assert.deepEqual((await c.chamar('GET', '/api/pedidos')).corpo.totais, { faturado: 10000, lucro: 4500, repasse: 1500, concluidos: 1 });
+    assert.deepEqual((await c.chamar('GET', '/api/revendas')).corpo, [{ nome: 'Revenda A', telefone: '31999990000' }]);
+    assert.ok((await c.chamar('GET', '/api/atividades?tipo=pedidos')).corpo.some((a) => a.acao === 'pedido_movido'));
+    ev.parar();
+
+    // resolver: conversa já conhecida responde mesmo sem WhatsApp; desconhecida = 404 com explicação
+    const lateral = new DatabaseSync(path.join(DATA, B.ARQ_BANCO));
+    lateral.exec("PRAGMA busy_timeout = 5000; INSERT INTO chats (jid, nome, telefone, ultima_ts) VALUES ('553188887777@s.whatsapp.net', 'X', '+553188887777', 10)");
+    lateral.close();
+    assert.deepEqual((await c.chamar('GET', '/api/whatsapp/resolver?telefone=(31)%2098888-7777')).corpo, { jid: '553188887777@s.whatsapp.net' });
+    const nada = await c.chamar('GET', '/api/whatsapp/resolver?telefone=31911112222');
+    assert.equal(nada.status, 404); assert.match(nada.corpo.erro, /WhatsApp/);
+    assert.equal((await c.chamar('GET', '/api/whatsapp/resolver?telefone=123')).status, 404);
+
+    // backup .db + restaurar (troca tudo)
     const bk = await c.chamar('POST', '/api/backup/agora', {});
-    assert.equal(bk.status, 200);
+    assert.equal(bk.status, 200); assert.equal(bk.corpo.pedidos, 2);
     const nomeBk = path.basename(bk.corpo.arquivo);
-    assert.equal((await c.chamar('DELETE', '/api/placas/p0002')).status, 200);
-    assert.equal((await c.chamar('POST', '/api/senha/trocar', { atual: 'abc123', senha: 'nova-senha', confirmar: 'nova-senha' })).status, 200);
+    assert.match(nomeBk, /^crm-placas-kanban-manual-/);
+    assert.deepEqual((await c.chamar('POST', '/api/pedidos/excluir', { id: p1.id })).corpo, { ok: true });
+    assert.equal((await c.chamar('GET', '/api/pedidos')).corpo.pedidos.length, 1);
     const prev = await c.chamar('POST', `/api/restaurar-copia?onde=padrao&nome=${encodeURIComponent(nomeBk)}`);
-    assert.equal(prev.corpo.modo, 'trocar'); assert.equal(prev.corpo.placas, 31);
+    assert.equal(prev.corpo.modo, 'trocar'); assert.equal(prev.corpo.pedidos, 2);
     const rest = await c.chamar('POST', `/api/restaurar-copia?onde=padrao&nome=${encodeURIComponent(nomeBk)}&confirmar=1`);
     assert.equal(rest.status, 200, JSON.stringify(rest.corpo));
     assert.ok(fs.existsSync(rest.corpo.seguranca), 'cópia do estado anterior');
-    assert.equal((await c.chamar('GET', '/api/placas')).corpo.length, 31, 'placa excluída voltou');
-    await c.chamar('POST', '/api/sair', {}); c.sair();
-    assert.equal((await c.chamar('POST', '/api/senha/entrar', { senha: 'abc123' })).status, 400, 'senha antiga não volta com a restauração');
-    assert.equal((await c.chamar('POST', '/api/senha/entrar', { senha: 'nova-senha' })).status, 200);
-    // exportar no formato antigo e importar (juntar) de volta
+    assert.equal((await c.chamar('GET', '/api/pedidos')).corpo.pedidos.length, 2, 'pedido excluído voltou');
+
+    // cópia sem a tabela de pedidos (do CRM Placas): entra, e os pedidos atuais continuam
+    const antiga = path.join(pastaNova('antiga'), 'copia.db');
+    B.criarVazio(antiga);
+    const a = new DatabaseSync(antiga);
+    a.exec("DROP TABLE pedidos; DROP TABLE revendas; INSERT INTO placas VALUES ('x1', '{\"placa\":\"OLD0001\"}', '')");
+    a.close();
+    const ra = await c.chamar('POST', '/api/restaurar?confirmar=1', fs.readFileSync(antiga), true);
+    assert.equal(ra.status, 200, JSON.stringify(ra.corpo));
+    assert.equal((await c.chamar('GET', '/api/pedidos')).corpo.pedidos.length, 2);
+    assert.equal((await c.chamar('GET', '/api/placas')).corpo.length, 1);
+    assert.equal((await c.chamar('GET', '/api/revendas')).corpo.length, 1);
+
+    // exportar .json.gz e juntar de volta
     const exp = await c.chamar('POST', '/api/backup', {});
     const json = JSON.parse(zlib.gunzipSync(exp.corpo));
-    assert.equal(json.formato, 'crm-placas-backup'); assert.equal(json.placas.length, 31); assert.equal(json.mensagens.length, 2301);
-    assert.equal((await c.chamar('DELETE', '/api/placas/p0003')).status, 200);
+    assert.equal(json.pedidos.length, 2); assert.equal(json.revendas.length, 1);
+    await c.chamar('POST', '/api/pedidos/atualizar', { id: p2.id, pago: 999999 });
     const imp = await c.chamar('POST', '/api/restaurar?confirmar=1', exp.corpo, true);
     assert.equal(imp.status, 200, JSON.stringify(imp.corpo)); assert.equal(imp.corpo.modo, 'juntar');
-    assert.equal((await c.chamar('GET', '/api/placas')).corpo.length, 31);
-    // recuperar senha com o código (o da troca de senha)
-    await c.chamar('POST', '/api/sair', {}); c.sair();
-    const novoCod = (await (async () => { await c.chamar('POST', '/api/senha/entrar', { senha: 'nova-senha' }); return c.chamar('POST', '/api/senha/novo-codigo', { atual: 'nova-senha' }); })()).corpo.codigo;
-    await c.chamar('POST', '/api/sair', {}); c.sair();
-    assert.equal((await c.chamar('POST', '/api/senha/recuperar', { codigo: 'AAAA-BBBB-CCCC-DDDD', senha: 'outra1', confirmar: 'outra1' })).status, 400);
-    const rec = await c.chamar('POST', '/api/senha/recuperar', { codigo: novoCod, senha: 'outra1', confirmar: 'outra1' });
-    assert.equal(rec.status, 200); assert.ok(rec.corpo.codigo);
-    assert.equal((await c.chamar('GET', '/api/placas')).corpo.length, 31, 'recuperar não apaga nada');
-    // código local (Bloco de Notas) também serve
+    assert.equal((await c.chamar('GET', '/api/pedidos')).corpo.pedidos.find((x) => x.id === p2.id).pago, 2000);
+
+    // código local (Bloco de Notas) recupera a senha sem apagar nada
     await c.chamar('POST', '/api/sair', {}); c.sair();
     assert.equal((await c.chamar('POST', '/api/senha/codigo-local', {})).status, 200);
     const codLocal = /Código: (\S+)/.exec(fs.readFileSync(path.join(DATA, 'RECUPERAR-SENHA.txt'), 'utf8'))[1];
     assert.equal((await c.chamar('POST', '/api/senha/recuperar', { codigo: codLocal, senha: 'mais1x', confirmar: 'mais1x' })).status, 200);
-    assert.ok(!fs.existsSync(path.join(DATA, 'RECUPERAR-SENHA.txt')));
-    assert.deepEqual(nuvem.estado.escritas, []);
-    // depois de migrado, abrir de novo não fala com a nuvem
-    const pedidosAntes = nuvem.estado.pedidos.length;
-    srv.kill(); await new Promise((r) => srv.once('exit', r));
-    const srv2 = iniciarServidor(DATA, porta, cfg);
-    try {
-      await esperar(async () => (await c.chamar('GET', '/api/sessao')).corpo.estado === 'local');
-      await new Promise((r) => setTimeout(r, 2500));
-      assert.equal(nuvem.estado.pedidos.length, pedidosAntes, 'nenhum pedido à nuvem depois de migrado');
-      assert.equal((await c.chamar('GET', '/api/placas')).status, 401, 'reabrir pede a senha de novo');
-    } finally { srv2.kill(); await new Promise((r) => srv2.once('exit', r)); }
-  } catch (e) { console.error(srv.log()); throw e; }
-  finally { if (srv.exitCode === null) srv.kill(); }
-}));
+    assert.equal((await c.chamar('GET', '/api/pedidos')).corpo.pedidos.length, 2);
 
-test('ponta a ponta: sessão expirada mostra pedido de e-mail/senha e nada muda até acertar', { timeout: 60000 }, () => comNuvem(async (nuvem) => {
-  nuvem.estado.falhas.refreshInvalido = true;
-  const DATA = pastaAntiga('e2e-sess', { nuvem });
-  const cfg = path.join(DATA, '..', 'cfg-e2e2-' + process.pid + '.json'); fs.writeFileSync(cfg, JSON.stringify(config(nuvem)));
-  const porta = 37100 + (process.pid % 2000);
-  const srv = iniciarServidor(DATA, porta, cfg);
-  try {
-    const c = cliente(porta);
-    const s = await esperar(async () => { const r = await c.chamar('GET', '/api/sessao'); return r.corpo.migracao?.status === 'erro' && r.corpo; });
-    assert.equal(s.estado, 'migrar'); assert.equal(s.migracao.pedirLogin, true);
-    assert.equal((await c.chamar('GET', '/api/placas')).status, 409, 'nada funciona como vazio');
-    assert.ok(!fs.existsSync(path.join(DATA, M.ARQ_BANCO)));
-    await c.chamar('POST', '/api/migracao/entrar', { email: 'dono@exemplo.test', senha: 'senha-antiga' });
+    // reabrir: os dados continuam e a senha é pedida de novo
+    await fechar(srv);
+    srv2 = iniciarServidor(DATA, porta, { CRM_PAI: '1' });
     await esperar(async () => (await c.chamar('GET', '/api/sessao')).corpo.estado === 'local');
-  } finally { srv.kill(); }
-}, { placas: 4, chats: 4, mensagens: 4 }));
-
-test('instalação nova (sem nada da nuvem): começa vazia e pede para criar a senha', { timeout: 30000 }, async () => {
-  const DATA = pastaNova('nova');
-  const porta = 38200 + (process.pid % 1000);
-  const srv = iniciarServidor(DATA, porta, path.join(DATA, 'nao-existe.json'));
-  try {
-    const c = cliente(porta);
-    const s = await esperar(async () => { const r = await c.chamar('GET', '/api/sessao'); return r.corpo.estado === 'local' && r.corpo; });
-    assert.equal(s.senhaDefinida, false);
-  } finally { srv.kill(); }
+    assert.equal((await c.chamar('GET', '/api/pedidos')).status, 401);
+    assert.equal((await c.chamar('POST', '/api/senha/entrar', { senha: 'mais1x' })).status, 200);
+    assert.equal((await c.chamar('GET', '/api/pedidos')).corpo.pedidos.length, 2);
+    // quando o programa da janela fecha a entrada, o servidor sai sozinho
+    const saiu = new Promise((r) => srv2.once('exit', r));
+    srv2.stdin.end();
+    assert.equal(await saiu, 0);
+  } catch (e) { console.error(srv.log(), srv2?.log() || ''); throw e; }
+  finally { await fechar(srv); if (srv2) await fechar(srv2); }
 });

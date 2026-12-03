@@ -1,8 +1,8 @@
-// CRM Placas: servidor local. Os dados ficam todos neste computador (banco SQLite em data\crm-placas.db);
+// CRM Placas Kanban: servidor local. Os dados ficam todos neste computador (banco SQLite crm-placas-kanban.db);
 // o WhatsApp roda aqui também. Escuta só neste computador (127.0.0.1). Mensagens saem apenas quando você clica em Enviar.
-// A nuvem antiga (Supabase) só é usada uma vez, para trazer os dados na primeira abertura desta versão.
 import http from 'node:http';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
@@ -10,22 +10,22 @@ import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
-import { DatabaseSync } from 'node:sqlite';
 import makeWASocket, {
   Browsers, BufferJSON, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion, getContentType, normalizeMessageContent, proto, useMultiFileAuthState
 } from 'baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import * as B from './banco.mjs';
-import * as M from './migracao.mjs';
+import * as P from './pedidos.mjs';
 import * as BK from './backup.mjs';
 import * as S from './seguranca.mjs';
 import './public/detecta-placa.js';
 
 const gzip = promisify(zlib.gzip);
-const PORT = Number(process.env.CRM_PORT) || 3418;
+const PORT = Number(process.env.CRM_PORT) || 3428;
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const DATA = process.env.CRM_DATA || path.join(ROOT, 'data');
+// Os dados ficam fora da pasta do programa: atualizar ou desinstalar nunca mexe neles.
+const DATA = process.env.CRM_DATA || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'CRM Placas Kanban', 'data');
 const TESTE = process.env.CRM_TESTE === '1';
 const SEM_WHATSAPP = process.env.CRM_SEM_WHATSAPP === '1';
 const AUTH = path.join(DATA, 'auth');
@@ -34,8 +34,6 @@ const MIDIA = path.join(DATA, 'midia');
 const LIMITE_ENVIO = 50 * 1024 * 1024;
 const LIMITE_BACKUP = 1024 * 1024 * 1024;
 const LOGS = path.join(DATA, 'logs');
-let CONFIG = {};
-try { CONFIG = JSON.parse(fs.readFileSync(process.env.CRM_CONFIG || path.join(ROOT, 'config.json'), 'utf8')); } catch {}
 fs.mkdirSync(MIDIA, { recursive: true });
 fs.mkdirSync(BK.pastaPadrao(DATA), { recursive: true });
 fs.mkdirSync(LOGS, { recursive: true });
@@ -48,6 +46,8 @@ function gravarLog(nivel, partes) {
     fs.appendFileSync(arquivoLog(), `${new Date().toISOString()} ${nivel} ${txt}\n`);
   } catch {}
 }
+// Se o programa que abriu o servidor fechar, escrever na saída não pode virar erro.
+for (const s of [process.stdout, process.stderr]) s.on('error', () => {});
 for (const [nivel, fn] of [['INFO', 'log'], ['ERRO', 'error'], ['AVISO', 'warn']]) {
   const original = console[fn].bind(console);
   console[fn] = (...a) => { gravarLog(nivel, a); original(...a); };
@@ -56,10 +56,9 @@ try { for (const n of fs.readdirSync(LOGS).filter((n) => /^crm-.*\.log$/.test(n)
 process.on('unhandledRejection', (e) => console.error('Promessa sem tratamento:', e));
 process.on('uncaughtException', (e) => console.error('Exceção sem tratamento:', e));
 
-/* Estado: 'migrar' (dados ainda na nuvem antiga) ou 'local' (banco deste PC ativo) */
-const ARQ_BANCO = path.join(DATA, M.ARQ_BANCO);
+/* Estado: 'iniciando' (abrindo o banco) ou 'local' (pronto) */
+const ARQ_BANCO = path.join(DATA, B.ARQ_BANCO);
 let db = null, estado = 'iniciando';
-const mig = { status: 'parado', etapa: '', texto: '', feitas: 0, total: 0, tabela: '', erro: null, pedirLogin: false, backups: [], sinais: [] };
 const meta = (k, p = '') => (db ? B.lerMeta(db, k, p) : p);
 function quem() { return { email: meta('quem_email'), nome: meta('quem_nome') || 'Você' }; }
 
@@ -67,7 +66,7 @@ function quem() { return { email: meta('quem_email'), nome: meta('quem_nome') ||
 const ouvintes = new Map();
 function avisar(tipo, dados = {}) {
   for (const [res, o] of ouvintes) {
-    if (!o.auth && tipo !== 'sessao' && tipo !== 'migracao') continue;
+    if (!o.auth && tipo !== 'sessao') continue;
     const corpo = tipo === 'sessao' ? sessaoPublica(o.auth) : dados;
     try { if (res.destroyed) ouvintes.delete(res); else res.write(`event: ${tipo}\ndata: ${JSON.stringify(corpo)}\n\n`); }
     catch { ouvintes.delete(res); }
@@ -95,19 +94,18 @@ function avisarDados() { if (db) avisar('dados', estadoDados()); }
 /* Sessão da tela: só a senha. O acesso vale até o CRM ser fechado (ou "Bloquear"). */
 const sessoesUi = new Set();
 const hashTok = (t) => crypto.createHash('sha256').update(String(t)).digest('hex');
-function tokenDe(req) { const m = /(?:^|;\s*)crm_s=([a-f0-9]{64})/.exec(req.headers.cookie || ''); return m ? m[1] : ''; }
+function tokenDe(req) { const m = /(?:^|;\s*)crmk_s=([a-f0-9]{64})/.exec(req.headers.cookie || ''); return m ? m[1] : ''; }
 function autenticado(req) { const t = tokenDe(req); return !!t && sessoesUi.has(hashTok(t)); }
 function abrirSessaoUi(res) {
   const t = crypto.randomBytes(32).toString('hex');
   sessoesUi.add(hashTok(t));
-  res.setHeader('Set-Cookie', `crm_s=${t}; HttpOnly; SameSite=Strict; Path=/`);
+  res.setHeader('Set-Cookie', `crmk_s=${t}; HttpOnly; SameSite=Strict; Path=/`);
 }
 function sessaoPublica(auth) {
   const base = { estado, versao: process.env.CRM_VERSAO || 'dev' };
-  if (estado === 'migrar') return { ...base, migracao: mig };
   if (estado !== 'local') return base;
   const s = { ...base, senhaDefinida: S.temSenha(db), desbloqueado: !!auth, espera: S.espera(db) };
-  if (auth) Object.assign(s, { logado: true, conta: { empresa_id: 'local', empresa: meta('empresa'), nome: meta('quem_nome') || '', email: meta('quem_email') }, dados: estadoDados(), origem: meta('origem'), backupDe: meta('backup_de') });
+  if (auth) Object.assign(s, { logado: true, conta: { empresa_id: 'local', empresa: meta('empresa'), nome: meta('quem_nome') || '', email: meta('quem_email') }, dados: estadoDados(), origem: meta('origem') });
   return s;
 }
 
@@ -171,7 +169,7 @@ function esvaziarFila() {
         const d = JSON.parse(l.dados);
         const r = B.transacao(db, () => { const r = B.aplicarItem(db, l.tipo, d, { quem: quem() }); db.prepare('DELETE FROM fila WHERE seq = ?').run(l.seq); return r; });
         falhasItem.delete(l.seq); seqs = [];
-        if (l.tipo === 'mover') { avisarMensagens([]); avisarPlacas(); }
+        if (l.tipo === 'mover') { avisarMensagens([]); avisarPlacas(); avisar('pedidos'); }
         else if (l.tipo === 'editar') avisarMensagens([d.jid]);
         else if (l.tipo === 'consulta') avisarPlacas();
         else if (l.tipo === 'placas' && r.feitas?.length) { avisarPlacas(); avisar('placa-auto', { placas: r.feitas }); }
@@ -439,7 +437,7 @@ async function conectar() {
   if (minha !== geracao) return;
   sock = makeWASocket({
     auth: state, ...(version ? { version } : {}),
-    browser: Browsers.windows('CRM Placas'),
+    browser: Browsers.windows('CRM Placas Kanban'),
     logger: pino({ level: 'silent' }),
     markOnlineOnConnect: false, // o celular continua recebendo notificações
     syncFullHistory: true,
@@ -517,8 +515,9 @@ function falhaAoConectar(e) {
   agendarConexao(Math.min(30000, 1000 * 2 ** Math.min(tentativas, 5)));
 }
 
-/* Abertura do banco e migração */
-function abrirLocal() {
+/* Abertura do banco */
+function iniciar() {
+  if (!fs.existsSync(ARQ_BANCO)) { B.criarVazio(ARQ_BANCO); console.log('Instalação nova: banco local criado.'); }
   db = B.abrir(ARQ_BANCO);
   const problema = B.conferir(db);
   if (problema) console.error('ATENÇÃO: conferência do banco:', problema);
@@ -527,43 +526,6 @@ function abrirLocal() {
   agendarFlush(0);
   conectar().catch(falhaAoConectar);
   setTimeout(backupAutomatico, TESTE ? 1500 : 60000);
-}
-let migrando = null;
-function iniciarMigracao(fn) {
-  if (migrando) return migrando;
-  Object.assign(mig, { status: 'rodando', erro: null, etapa: '', texto: 'Começando…', feitas: 0, total: 0, tabela: '' });
-  avisar('migracao', mig);
-  const progresso = (p) => { Object.assign(mig, { feitas: 0, total: 0, tabela: '' }, p); avisar('migracao', mig); };
-  migrando = (async () => {
-    try {
-      const r = await fn(progresso);
-      console.log('Migração concluída:', JSON.stringify(r));
-      Object.assign(mig, { status: 'ok', texto: 'Pronto.' });
-      abrirLocal();
-      anotar('dados_migrados', '', { origem: meta('origem'), placas: r.tabelas?.placas?.gravadas, conversas: r.tabelas?.chats?.gravadas, mensagens: r.tabelas?.mensagens?.gravadas });
-    } catch (e) {
-      console.error('Migração não concluída (nada foi mudado):', e?.tipo || '', e?.message, e?.detalhe || '');
-      const tipo = e instanceof M.ErroMigracao ? e.tipo : 'local';
-      Object.assign(mig, { status: 'erro', erro: { tipo, mensagem: e instanceof M.ErroMigracao ? e.message : 'Algo deu errado: ' + (e?.message || e) + '. Nada foi mudado.' } });
-      if (tipo === 'sessao') mig.pedirLogin = true;
-      mig.backups = M.backupsJson(DATA).slice(0, 5).map((b) => ({ nome: b.nome, ts: b.ts, tamanho: b.tamanho }));
-    } finally { migrando = null; avisar('migracao', mig); avisar('sessao'); }
-  })();
-  return migrando;
-}
-const detectar = (banco, novas) => docsDePlacas(novas, banco);
-function migrarNuvem(credenciais = {}) { return iniciarMigracao((progresso) => M.migrarDaNuvem({ DATA, config: CONFIG, detectar, progresso, ...credenciais })); }
-
-function iniciar() {
-  if (fs.existsSync(ARQ_BANCO)) return abrirLocal();
-  const sinais = M.sinaisDeDados(DATA);
-  mig.sinais = sinais;
-  // Só o banco pré-nuvem (crm.db) não conta como nuvem: ele é oferecido depois, dentro do CRM.
-  if (!sinais.filter((s) => s !== 'crm.db').length) { M.criarVazio(DATA); console.log('Instalação nova: banco local criado.'); return abrirLocal(); }
-  estado = 'migrar';
-  mig.backups = M.backupsJson(DATA).slice(0, 5).map((b) => ({ nome: b.nome, ts: b.ts, tamanho: b.tamanho }));
-  if (sinais.includes('sessao')) migrarNuvem();
-  else { Object.assign(mig, { status: 'erro', pedirLogin: true, erro: { tipo: 'sessao', mensagem: 'Para trazer os seus dados da nuvem antiga, entre uma única vez com o e-mail e a senha que você usava.' } }); }
 }
 
 /* Backup */
@@ -589,13 +551,15 @@ function infoBackups() {
 }
 // Troca o banco inteiro por uma cópia .db. Antes: aplica a fila e guarda uma cópia do estado atual.
 // A senha atual, a pasta de backup e os itens com defeito (fila_erros) continuam valendo.
-function restaurarBanco(arquivo) {
+function restaurarBanco(arquivo, temPedidos) {
   clearTimeout(tFlush);
   esvaziarFila();
   if (contarPendentes() > 0) throw new Error('Ainda há mensagens sendo gravadas. Tente de novo em alguns segundos.');
   const seguranca = BK.fazerBackup(db, DATA, 'antes-de-restaurar', { soPadrao: true }).arquivo;
   const manter = db.prepare("SELECT chave, valor FROM meta WHERE chave LIKE 'senha_%' OR chave LIKE 'recuperacao_%' OR chave LIKE 'backup_%'").all();
   const erros = db.prepare('SELECT origem, seq_original, empresa, tipo, dados, erro, ts, situacao FROM fila_erros').all();
+  // Cópia sem a tabela de pedidos (feita pelo CRM Placas): os pedidos deste app continuam.
+  const guardar = temPedidos ? null : B.exportarPedidos(db);
   const tmp = ARQ_BANCO + '.restaurando';
   for (const s of ['', '-wal', '-shm']) fs.rmSync(tmp + s, { force: true });
   fs.copyFileSync(arquivo, tmp);
@@ -603,6 +567,7 @@ function restaurarBanco(arquivo) {
   try {
     B.transacao(novo, () => {
       for (const m of manter) B.gravarMeta(novo, m.chave, m.valor);
+      if (guardar) B.juntarPedidos(novo, guardar.pedidos, guardar.revendas);
       if (!manter.some((m) => m.chave === 'senha_erros')) B.gravarMeta(novo, 'senha_erros', 0);
       const ja = new Set(novo.prepare('SELECT tipo, dados FROM fila_erros').all().map((r) => r.tipo + '|' + r.dados));
       const ins = novo.prepare('INSERT INTO fila_erros (origem, seq_original, empresa, tipo, dados, erro, ts, situacao) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
@@ -620,14 +585,14 @@ function restaurarBanco(arquivo) {
   } finally {
     db = B.abrir(ARQ_BANCO);
   }
-  avisarPlacas(); avisarMensagens([]); avisarDados();
+  avisarPlacas(); avisarMensagens([]); avisarDados(); avisar('pedidos');
   return seguranca;
 }
 // Janela do Windows para escolher a pasta (outro disco, pendrive).
 function escolherPasta() {
   return new Promise((pronto) => {
     if (TESTE) return pronto(process.env.CRM_TESTE_PASTA || '');
-    const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description='Escolha onde guardar as cópias do CRM Placas (outro disco ou pendrive)'; $f.ShowNewFolderButton=$true; $w=New-Object System.Windows.Forms.Form; $w.TopMost=$true; if($f.ShowDialog($w) -eq 'OK'){ $f.SelectedPath }";
+    const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description='Escolha onde guardar as cópias do CRM Placas Kanban (outro disco ou pendrive)'; $f.ShowNewFolderButton=$true; $w=New-Object System.Windows.Forms.Form; $w.TopMost=$true; if($f.ShowDialog($w) -eq 'OK'){ $f.SelectedPath }";
     const p = spawn('powershell.exe', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true });
     let out = '';
     p.stdout.on('data', (d) => { out += d.toString('utf8'); });
@@ -651,65 +616,44 @@ function validarPasta(p) {
   return { pasta: path.resolve(pasta) };
 }
 
-/* Dados antigos deste PC (CRM local da época antes da nuvem): podem ser trazidos para o banco atual */
-function bancoAntigo() {
-  const opcoes = [path.join(DATA, 'crm.db'), path.join(process.env.LOCALAPPDATA || '', 'Controle de Placas', 'data', 'controle.db')];
-  for (const arq of opcoes) {
-    if (!fs.existsSync(arq)) continue;
-    try {
-      const b = new DatabaseSync(arq, { readOnly: true });
-      try {
-        const ids = b.prepare('SELECT id FROM placas').all().map((r) => r.id);
-        const c = b.prepare('SELECT COUNT(*) AS n FROM chats').get().n;
-        const tem = db.prepare('SELECT 1 FROM placas WHERE id = ?');
-        const faltam = ids.filter((id) => !tem.get(id)).length;
-        if (faltam) return { arquivo: arq, placas: ids.length, conversas: c, faltam };
-      } finally { b.close(); }
-    } catch {}
-  }
-  return null;
-}
-function trazerAntigo(arq) {
-  const b = new DatabaseSync(arq, { readOnly: true });
-  try {
-    const tem = (t) => !!b.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
-    return B.transacao(db, () => {
-      const placas = b.prepare('SELECT id, doc FROM placas').all().filter((r) => !db.prepare('SELECT 1 FROM placas WHERE id = ?').get(r.id));
-      if (placas.length) B.gravarPlacas(db, placas.map((r) => ({ id: r.id, doc: JSON.parse(r.doc) })));
-      if (tem('lid_pn')) for (const r of b.prepare('SELECT lid, pn FROM lid_pn').all()) db.prepare('INSERT OR IGNORE INTO lid_pn (lid, pn) VALUES (?, ?)').run(r.lid, r.pn);
-      if (tem('contatos')) for (const r of b.prepare('SELECT jid, nome, forte FROM contatos').all()) salvaContato(r.jid, r.nome, r.forte);
-      const ultCli = new Map(b.prepare('SELECT jid, MAX(ts) AS t FROM mensagens WHERE de_mim = 0 GROUP BY jid').all().map((r) => [r.jid, r.t]));
-      const insC = db.prepare('INSERT OR IGNORE INTO chats (jid, nome, telefone, ultima_ts, ultima_txt, ultima_cliente_ts, nao_lidas, arquivada) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
-      const chats = b.prepare('SELECT * FROM chats').all();
-      for (const c of chats) insC.run(c.jid, c.nome || '', c.telefone || '', c.ultima_ts || 0, c.ultima_txt || '', ultCli.get(c.jid) || 0, c.nao_lidas || 0, c.arquivada ? 1 : 0);
-      const colMidia = b.prepare('PRAGMA table_info(mensagens)').all().some((c) => c.name === 'midia');
-      const insM = db.prepare('INSERT OR IGNORE INTO mensagens (jid, id, de_mim, ts, texto, midia_tipo, midia) VALUES (?, ?, ?, ?, ?, ?, ?)');
-      for (const m of b.prepare(`SELECT jid, id, de_mim, ts, texto${colMidia ? ', midia_tipo, midia' : ''} FROM mensagens`).all()) insM.run(m.jid, m.id, m.de_mim ? 1 : 0, m.ts, m.texto, m.midia_tipo || null, m.midia || null);
-      return { placas: placas.length, conversas: chats.length };
-    });
-  } finally { b.close(); }
-}
-
 /* Recuperação de senha pelo próprio computador: um código de uso único aparece no Bloco de Notas */
 let codigoLocal = null, ultimoCodigoLocal = 0;
 function criarCodigoLocal() {
   const codigo = S.novoCodigo().slice(0, 9);
   codigoLocal = { codigo, ate: Date.now() + 15 * 60000 };
   const arq = path.join(DATA, 'RECUPERAR-SENHA.txt');
-  fs.writeFileSync(arq, `CRM Placas - código para criar uma senha nova\r\n\r\nCódigo: ${codigo}\r\n\r\nVale por 15 minutos e só uma vez. Digite este código na tela "Esqueci a senha" do CRM.\r\nSe não foi você que pediu, pode apagar este arquivo.\r\n`);
+  fs.writeFileSync(arq, `CRM Placas Kanban - código para criar uma senha nova\r\n\r\nCódigo: ${codigo}\r\n\r\nVale por 15 minutos e só uma vez. Digite este código na tela "Esqueci a senha" do CRM.\r\nSe não foi você que pediu, pode apagar este arquivo.\r\n`);
   if (!TESTE) { try { spawn('notepad.exe', [arq], { detached: true, stdio: 'ignore', windowsHide: false }).unref(); } catch {} }
   return arq;
 }
 
+/* Número digitado -> conversa. Primeiro as conversas que já existem aqui; senão, pergunta ao WhatsApp. */
+async function resolverTelefone(telefone) {
+  const numeros = P.numerosPossiveis(telefone);
+  if (!numeros.length) return { erro: 'Confira o número: use DDD e telefone, como (31) 99999-0000.' };
+  const conversa = db.prepare('SELECT jid FROM chats WHERE telefone = ? ORDER BY ultima_ts DESC LIMIT 1');
+  for (const n of numeros) {
+    const c = conversa.get('+' + n);
+    if (c) return { jid: c.jid };
+  }
+  if (wa.status !== 'conectado' || !sock) return { erro: 'O WhatsApp não está conectado neste computador.' };
+  let achados;
+  try { achados = await sock.onWhatsApp(...numeros.map((n) => n + '@s.whatsapp.net')); }
+  catch (e) { console.error('Procurar número:', e?.message); return { erro: 'Não consegui consultar o WhatsApp agora. Tente de novo.' }; }
+  const validos = (achados || []).filter((a) => a?.exists && a.jid);
+  const achado = numeros.map((n) => validos.find((a) => a.jid.startsWith(n + '@'))).find(Boolean) || validos[0];
+  return achado ? { jid: canonico(achado.jid) } : { erro: 'Este número não está no WhatsApp.' };
+}
+
 /* Servidor web */
-const ARQUIVOS = {
-  '/': ['index.html', 'text/html; charset=utf-8'],
-  '/style.css': ['style.css', 'text/css; charset=utf-8'],
-  '/favicon.svg': ['favicon.svg', 'image/svg+xml'],
-  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
-  '/conversas.js': ['conversas.js', 'text/javascript; charset=utf-8'],
-  '/detecta-placa.js': ['detecta-placa.js', 'text/javascript; charset=utf-8']
-};
+// Telas: qualquer arquivo de app\public com extensão conhecida (nada fora dessa pasta).
+const TIPOS_TELA = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', svg: 'image/svg+xml', png: 'image/png', ico: 'image/x-icon', woff2: 'font/woff2' };
+function arquivoDaTela(p) {
+  const m = /^\/((?:[A-Za-z0-9_-]+\/)*[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.(html|css|js|svg|png|ico|woff2))$/.exec(p === '/' ? '/index.html' : p);
+  if (!m) return null;
+  const arquivo = path.join(PUBLIC, m[1]);
+  return fs.existsSync(arquivo) ? { arquivo, tipo: TIPOS_TELA[m[2]] } : null;
+}
 const HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`]);
 const CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 function json(res, codigo, corpo) {
@@ -762,10 +706,11 @@ function servirArquivo(req, res, arquivo, info, baixar) {
 }
 // Filtro "Tipo" do registro de atividades.
 const CATEGORIAS = {
+  pedidos: ['pedido_criado', 'pedido_editado', 'pedido_movido', 'pedido_excluido'],
   placas: ['placa_criada', 'placa_auto', 'placa_editada', 'placa_excluida', 'placas_importadas', 'placas_atualizadas', 'placas_excluidas', 'consulta_enviada'],
   conversas: ['mensagem_enviada', 'arquivo_enviado', 'conversas_arquivadas', 'conversas_desarquivadas'],
   acessos: ['entrou', 'saiu', 'whatsapp_conectado', 'whatsapp_desconectado', 'senha_criada', 'senha_trocada', 'senha_recuperada', 'codigo_recuperacao_novo'],
-  dados: ['backup_baixado', 'backup_restaurado', 'backup_feito', 'dados_migrados', 'pasta_backup']
+  dados: ['backup_baixado', 'backup_restaurado', 'backup_feito', 'pasta_backup']
 };
 function respostaSenha(res, r) { return json(res, r.espera ? 429 : 400, { erro: r.erro, espera: r.espera || 0 }); }
 
@@ -778,10 +723,11 @@ const servidor = http.createServer(async (req, res) => {
     const p = url.pathname;
     const auth = estado === 'local' && autenticado(req);
 
-    if (req.method === 'GET' && ARQUIVOS[p]) {
-      const [arq, tipo] = ARQUIVOS[p];
+    const tela = req.method === 'GET' ? arquivoDaTela(p) : null;
+    if (tela) {
+      const { arquivo, tipo } = tela;
       res.writeHead(200, { 'Content-Type': tipo, 'Content-Security-Policy': CSP, 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'Cache-Control': 'no-cache' });
-      return res.end(fs.readFileSync(path.join(PUBLIC, arq)));
+      return res.end(fs.readFileSync(arquivo));
     }
     if (req.method === 'GET' && p === '/api/eventos') {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-store', Connection: 'keep-alive' });
@@ -800,29 +746,7 @@ const servidor = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/versao') return json(res, 200, { versao: process.env.CRM_VERSAO || 'dev' });
     if (req.method === 'GET' && p === '/api/sessao') return json(res, 200, sessaoPublica(auth));
 
-    /* Migração (só enquanto os dados ainda estão na nuvem antiga) */
-    if (p.startsWith('/api/migracao/')) {
-      if (estado !== 'migrar') return json(res, 409, { erro: 'Os dados já estão neste computador.' });
-      if (req.method === 'GET' && p === '/api/migracao/estado') return json(res, 200, mig);
-      if (migrando) return json(res, 409, { erro: 'A cópia já está em andamento.' });
-      if (req.method === 'POST' && p === '/api/migracao/tentar') { migrarNuvem(); return json(res, 200, { ok: true }); }
-      if (req.method === 'POST' && p === '/api/migracao/entrar') {
-        const { email, senha } = await lerCorpo(req);
-        if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(String(email || '').trim())) return json(res, 400, { erro: 'Confira o e-mail.' });
-        if (!senha) return json(res, 400, { erro: 'Digite a senha.' });
-        migrarNuvem({ email, senha }); return json(res, 200, { ok: true });
-      }
-      if (req.method === 'POST' && p === '/api/migracao/usar-backup') {
-        const { nome, confirmo } = await lerCorpo(req);
-        if (confirmo !== true) return json(res, 400, { erro: 'Confirme que entendeu a data da cópia.' });
-        const b = M.backupsJson(DATA).find((x) => x.nome === nome);
-        if (!b) return json(res, 404, { erro: 'Não encontrei essa cópia.' });
-        iniciarMigracao((progresso) => M.migrarDeBackup({ DATA, arquivo: b.arquivo, detectar, progresso }));
-        return json(res, 200, { ok: true });
-      }
-      return json(res, 404, { erro: 'Não encontrado.' });
-    }
-    if (p.startsWith('/api/') && estado !== 'local') return json(res, 409, { erro: 'Os seus dados ainda estão sendo trazidos para este computador.' });
+    if (p.startsWith('/api/') && estado !== 'local') return json(res, 409, { erro: 'O CRM ainda está abrindo. Tente de novo em instantes.' });
 
     /* Senha */
     if (req.method === 'POST' && p === '/api/senha/criar') {
@@ -862,7 +786,7 @@ const servidor = http.createServer(async (req, res) => {
 
     if (req.method === 'POST' && p === '/api/sair') {
       sessoesUi.delete(hashTok(tokenDe(req))); anotar('saiu');
-      res.setHeader('Set-Cookie', 'crm_s=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+      res.setHeader('Set-Cookie', 'crmk_s=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
       return json(res, 200, { ok: true });
     }
     if (req.method === 'POST' && p === '/api/senha/trocar') {
@@ -895,6 +819,24 @@ const servidor = http.createServer(async (req, res) => {
       if (tipo) { onde.push(`acao IN (${tipo.map(() => '?').join(',')})`); args.push(...tipo); }
       const l = db.prepare(`SELECT id, email, nome, acao, alvo, detalhes, criado_em FROM atividades ${onde.length ? 'WHERE ' + onde.join(' AND ') : ''} ORDER BY id DESC LIMIT 200`).all(...args);
       return json(res, 200, l.map((a) => { let d = {}; try { d = JSON.parse(a.detalhes); } catch {} return { ...a, detalhes: d }; }));
+    }
+
+    /* Pedidos do quadro e revendas */
+    if (req.method === 'GET' && p === '/api/pedidos') return json(res, 200, P.lista(db));
+    if (req.method === 'GET' && p === '/api/revendas') return json(res, 200, P.revendas(db));
+    const acaoPedido = { '/api/pedidos': P.criar, '/api/pedidos/atualizar': P.atualizar, '/api/pedidos/mover': P.mover, '/api/pedidos/excluir': P.excluir }[p];
+    if (req.method === 'POST' && acaoPedido) {
+      let corpo;
+      try { corpo = await lerCorpo(req); } catch { return json(res, 400, { erro: 'Dados inválidos.' }); }
+      let r;
+      try { r = acaoPedido(db, corpo, quem()); }
+      catch (e) { if (e instanceof P.ErroPedido) return json(res, 400, { erro: e.message }); throw e; }
+      avisar('pedidos'); avisarDados();
+      return json(res, 200, r === true ? { ok: true } : r);
+    }
+    if (req.method === 'GET' && p === '/api/whatsapp/resolver') {
+      const r = await resolverTelefone(url.searchParams.get('telefone'));
+      return json(res, r.jid ? 200 : 404, r);
     }
 
     /* Placas */
@@ -1068,7 +1010,7 @@ const servidor = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/backup') {
       const buf = await gzip(JSON.stringify(B.exportar(db, meta('empresa'))));
       anotar('backup_baixado');
-      res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Length': buf.length, 'Content-Disposition': `attachment; filename="backup-crm-placas-${horaCarimbo()}.json.gz"`, 'Cache-Control': 'no-store' });
+      res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Length': buf.length, 'Content-Disposition': `attachment; filename="backup-crm-placas-kanban-${horaCarimbo()}.json.gz"`, 'Cache-Control': 'no-store' });
       return res.end(buf);
     }
     // Restaurar: arquivo enviado pela tela (.db = troca tudo pela cópia; .json.gz antigo = junta) ou uma cópia da lista.
@@ -1091,30 +1033,20 @@ const servidor = http.createServer(async (req, res) => {
           const c = BK.conferirArquivoDb(arquivo);
           if (c.erro) return json(res, 400, { erro: c.erro });
           if (!confirmar) return json(res, 200, { ...c.info, modo: 'trocar' });
-          const seguranca = restaurarBanco(arquivo);
+          const seguranca = restaurarBanco(arquivo, c.info.temPedidos);
           anotar('backup_restaurado', '', { ...c.info, modo: 'trocar' });
           return json(res, 200, { ok: true, ...c.info, modo: 'trocar', seguranca });
         }
-        const { b, erro } = M.lerArquivoBackup(buf || fs.readFileSync(arquivo));
+        const { b, erro } = BK.lerArquivoBackup(buf || fs.readFileSync(arquivo));
         if (erro) return json(res, 400, { erro });
-        const info = { placas: b.placas.length, conversas: (b.chats || []).length, mensagens: (b.mensagens || []).length, empresa: b.empresa || '', exportado_em: b.exportado_em, modo: 'juntar' };
+        const info = { pedidos: (b.pedidos || []).filter((x) => !x?.excluido_em).length, placas: b.placas.length, conversas: (b.chats || []).length, mensagens: (b.mensagens || []).length, empresa: b.empresa || '', exportado_em: b.exportado_em, modo: 'juntar' };
         if (!confirmar) return json(res, 200, info);
         const seguranca = BK.fazerBackup(db, DATA, 'antes-de-restaurar', { soPadrao: true }).arquivo;
         B.juntarBackup(db, b);
         anotar('backup_restaurado', '', info);
-        avisarPlacas(); avisarMensagens([]);
+        avisarPlacas(); avisarMensagens([]); avisar('pedidos');
         return json(res, 200, { ok: true, ...info, seguranca });
       } finally { if (apagar) fs.rmSync(arquivo, { force: true }); }
-    }
-    if (req.method === 'GET' && p === '/api/migracao') return json(res, 200, { local: bancoAntigo() });
-    if (req.method === 'POST' && p === '/api/migrar') {
-      const antigo = bancoAntigo();
-      if (!antigo) return json(res, 404, { erro: 'Não encontrei dados antigos que ainda faltam.' });
-      BK.fazerBackup(db, DATA, 'antes-de-restaurar', { soPadrao: true });
-      const feito = trazerAntigo(antigo.arquivo);
-      anotar('dados_migrados', '', { ...feito, origem: 'crm.db' });
-      avisarPlacas(); avisarMensagens([]);
-      return json(res, 200, feito);
     }
     if (req.method === 'GET' && p === '/api/problemas') {
       return json(res, 200, db.prepare('SELECT seq, origem, tipo, erro, ts, situacao, length(dados) AS tamanho FROM fila_erros ORDER BY seq DESC LIMIT 200').all());
@@ -1127,13 +1059,17 @@ const servidor = http.createServer(async (req, res) => {
 });
 
 servidor.on('error', (e) => {
-  if (e.code === 'EADDRINUSE') console.log(`O CRM Placas já está aberto em http://localhost:${PORT}`);
+  if (e.code === 'EADDRINUSE') console.log(`A porta ${PORT} já está em uso (o CRM Placas Kanban já está aberto?).`);
   else console.error(e.message);
   process.exit(1);
 });
 servidor.listen(PORT, '127.0.0.1', () => {
-  console.log(`CRM Placas aberto em http://localhost:${PORT}`);
-  try { iniciar(); } catch (e) { console.error('Ao iniciar:', e); }
+  try { iniciar(); } catch (e) { console.error('Ao iniciar:', e); process.exit(1); }
+  console.log(`CRM Placas Kanban aberto em http://localhost:${PORT}`);
+  process.stdout.write(`CRM-PRONTO ${PORT}\n`); // o programa da janela espera esta linha
 });
 // Antes de fechar, grava o que ficou na fila.
-for (const sinal of ['SIGINT', 'SIGTERM']) process.on(sinal, () => { try { esvaziarFila(); db?.close(); } catch {} process.exit(0); });
+function encerrar() { try { esvaziarFila(); db?.close(); } catch {} process.exit(0); }
+for (const sinal of ['SIGINT', 'SIGTERM']) process.on(sinal, encerrar);
+// Aberto pelo programa da janela: quando ele fecha (ou cai), a entrada termina e o servidor sai junto.
+if (process.env.CRM_PAI === '1') { process.stdin.on('end', encerrar); process.stdin.on('error', encerrar); process.stdin.resume(); }

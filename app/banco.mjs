@@ -1,8 +1,10 @@
-// Banco local do CRM Placas (SQLite, só neste computador).
-// Substitui as tabelas e funções que ficavam na nuvem (Supabase) com a mesma regra de cada uma:
-// registrar_mensagens, mover_chat, cadastrar_placas_auto, registrar_atividade e o registro automático
+// Banco local do CRM Placas Kanban (SQLite, só neste computador).
+// Regras: registrar_mensagens, mover_chat, cadastrar_placas_auto, registrar_atividade e o registro automático
 // das mudanças de placas. Toda escrita que mexe em mais de uma linha roda dentro de uma transação.
+import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+
+export const ARQ_BANCO = 'crm-placas-kanban.db';
 
 export const SCHEMA = `
   CREATE TABLE IF NOT EXISTS meta (chave TEXT PRIMARY KEY, valor TEXT NOT NULL);
@@ -29,8 +31,20 @@ export const SCHEMA = `
   CREATE TABLE IF NOT EXISTS fila_erros (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, origem TEXT NOT NULL DEFAULT '', seq_original INTEGER, empresa TEXT NOT NULL DEFAULT '',
     tipo TEXT NOT NULL, dados TEXT NOT NULL, erro TEXT NOT NULL, ts INTEGER NOT NULL, situacao TEXT NOT NULL DEFAULT 'pendente');
+  -- Dinheiro sempre em centavos inteiros. Excluir só marca excluido_em: nada é apagado.
+  CREATE TABLE IF NOT EXISTS pedidos (
+    id TEXT PRIMARY KEY, placa TEXT NOT NULL CHECK (placa <> ''), revenda TEXT NOT NULL DEFAULT '', telefone TEXT NOT NULL DEFAULT '',
+    restricao TEXT NOT NULL DEFAULT 'web' CHECK (restricao IN ('web', 'ws')),
+    custo INTEGER NOT NULL DEFAULT 0 CHECK (typeof(custo) = 'integer'), pago INTEGER NOT NULL DEFAULT 0 CHECK (typeof(pago) = 'integer'),
+    repasse INTEGER CHECK (repasse IS NULL OR typeof(repasse) = 'integer'),
+    coluna TEXT NOT NULL DEFAULT 'consulta' CHECK (coluna IN ('consulta', 'retirada', 'pagamento', 'concluido')),
+    jid TEXT NOT NULL DEFAULT '', obs TEXT NOT NULL DEFAULT '', ordem INTEGER NOT NULL DEFAULT 0,
+    criado_em TEXT NOT NULL, atualizado_em TEXT NOT NULL, concluido_em TEXT, excluido_em TEXT);
+  CREATE INDEX IF NOT EXISTS pedidos_coluna ON pedidos (coluna, ordem);
+  CREATE TABLE IF NOT EXISTS revendas (chave TEXT PRIMARY KEY, nome TEXT NOT NULL, telefone TEXT NOT NULL DEFAULT '', atualizado_em TEXT NOT NULL);
 `;
-export const TABELAS_DADOS = ['placas', 'chats', 'mensagens', 'atividades'];
+export const TABELAS_DADOS = ['placas', 'chats', 'mensagens', 'atividades', 'pedidos', 'revendas'];
+export const COLUNAS_PEDIDO = ['id', 'placa', 'revenda', 'telefone', 'restricao', 'custo', 'pago', 'repasse', 'coluna', 'jid', 'obs', 'ordem', 'criado_em', 'atualizado_em', 'concluido_em', 'excluido_em'];
 
 export function abrir(arquivo, opcoes = {}) {
   const db = new DatabaseSync(arquivo, opcoes);
@@ -39,6 +53,21 @@ export function abrir(arquivo, opcoes = {}) {
     db.exec(SCHEMA);
   }
   return db;
+}
+
+// Instalação nova: monta o banco num temporário e só dá o nome final quando está completo.
+export function criarVazio(arquivo) {
+  const tmp = arquivo + '.criando';
+  for (const s of ['', '-wal', '-shm', '-journal']) fs.rmSync(tmp + s, { force: true });
+  const db = abrir(tmp);
+  try {
+    gravarMeta(db, 'modo', 'local');
+    gravarMeta(db, 'origem', 'nova');
+    gravarMeta(db, 'criado_em', new Date().toISOString());
+    db.exec('PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;');
+  } finally { db.close(); }
+  if (fs.existsSync(arquivo)) throw new Error('já existe um banco; nada foi trocado');
+  fs.renameSync(tmp, arquivo);
 }
 
 // Transação simples; dentro de outra transação vira um SAVEPOINT (desfaz só a parte de dentro).
@@ -231,6 +260,7 @@ export function moverChat(db, de, para, telefone) {
     }
     const ligadas = db.prepare("SELECT id, doc FROM placas WHERE json_extract(doc, '$.jid') = ?").all(de);
     if (ligadas.length && de !== para) gravarPlacas(db, ligadas.map((r) => ({ id: r.id, doc: { ...JSON.parse(r.doc), jid: para } })));
+    if (de !== para) db.prepare('UPDATE pedidos SET jid = ? WHERE jid = ?').run(para, de);
   });
 }
 
@@ -247,22 +277,54 @@ export function listaMensagens(db, jid) {
 
 export function contagens(db) {
   const o = {};
-  for (const t of TABELAS_DADOS) o[t] = db.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
+  for (const t of TABELAS_DADOS) o[t] = db.prepare(`SELECT COUNT(*) AS n FROM ${t}${t === 'pedidos' ? ' WHERE excluido_em IS NULL' : ''}`).get().n;
   return o;
 }
 
-// Exporta no mesmo formato do arquivo de backup antigo (abre em qualquer versão do CRM Placas).
+// Exporta no formato .json de backup (o mesmo do CRM Placas, com pedidos e revendas a mais).
 export function exportar(db, empresa) {
   return {
     formato: 'crm-placas-backup', versao: 1, empresa: empresa || '', exportado_em: agora(),
     placas: db.prepare('SELECT id, doc, atualizado_em FROM placas ORDER BY id').all().map((r) => ({ id: r.id, doc: JSON.parse(r.doc), atualizado_em: r.atualizado_em })),
     chats: db.prepare('SELECT jid, nome, telefone, ultima_ts, ultima_txt, ultima_cliente_ts, nao_lidas, arquivada FROM chats ORDER BY jid').all().map((c) => ({ ...c, arquivada: !!c.arquivada })),
-    mensagens: db.prepare('SELECT jid, id, de_mim, ts, texto, midia_tipo, midia FROM mensagens ORDER BY jid, id').all().map((m) => ({ ...m, de_mim: !!m.de_mim }))
+    mensagens: db.prepare('SELECT jid, id, de_mim, ts, texto, midia_tipo, midia FROM mensagens ORDER BY jid, id').all().map((m) => ({ ...m, de_mim: !!m.de_mim })),
+    ...exportarPedidos(db)
+  };
+}
+// Todos os pedidos (inclusive os excluídos) e revendas, como vão para as cópias.
+export function exportarPedidos(db) {
+  return {
+    pedidos: db.prepare(`SELECT ${COLUNAS_PEDIDO.join(', ')} FROM pedidos ORDER BY id`).all().map((r) => ({ ...r })),
+    revendas: db.prepare('SELECT chave, nome, telefone, atualizado_em FROM revendas ORDER BY chave').all().map((r) => ({ ...r }))
   };
 }
 
-// Junta um arquivo de backup (formato antigo) com o que já existe. Nada é apagado:
-// placas do arquivo voltam como estavam nele; conversas e mensagens que já existem ficam como estão.
+// Grava pedidos e revendas vindos de uma cópia: o pedido volta como estava nela; os outros ficam.
+export function juntarPedidos(db, pedidos = [], revendas = []) {
+  return transacao(db, () => {
+    const ins = db.prepare(`INSERT INTO pedidos (${COLUNAS_PEDIDO.join(', ')}) VALUES (${COLUNAS_PEDIDO.map(() => '?').join(', ')})
+      ON CONFLICT(id) DO UPDATE SET ${COLUNAS_PEDIDO.slice(1).map((c) => c + ' = excluded.' + c).join(', ')}`);
+    for (const p of pedidos) {
+      if (!p || typeof p.id !== 'string' || typeof p.placa !== 'string') throw new Error('pedido inválido no arquivo');
+      const padrao = { revenda: '', telefone: '', restricao: 'web', custo: 0, pago: 0, repasse: null, coluna: 'consulta', jid: '', obs: '', ordem: 0, criado_em: agora(), atualizado_em: agora(), concluido_em: null, excluido_em: null };
+      ins.run(...COLUNAS_PEDIDO.map((c) => (p[c] === undefined ? padrao[c] : p[c])));
+    }
+    const rev = db.prepare('INSERT OR IGNORE INTO revendas (chave, nome, telefone, atualizado_em) VALUES (?, ?, ?, ?)');
+    for (const r of revendas) {
+      if (!r || typeof r.chave !== 'string' || typeof r.nome !== 'string') throw new Error('revenda inválida no arquivo');
+      rev.run(r.chave, r.nome, r.telefone ?? '', r.atualizado_em ?? agora());
+    }
+    // Renumera cada coluna: a ordem dentro dela é sempre 0, 1, 2...
+    const ordem = db.prepare('UPDATE pedidos SET ordem = ? WHERE id = ?'), n = {};
+    for (const r of db.prepare('SELECT id, coluna FROM pedidos WHERE excluido_em IS NULL ORDER BY coluna, ordem, criado_em, id').all()) {
+      n[r.coluna] = n[r.coluna] ?? 0;
+      ordem.run(n[r.coluna]++, r.id);
+    }
+  });
+}
+
+// Junta um arquivo de backup (.json) com o que já existe. Nada é apagado:
+// placas e pedidos do arquivo voltam como estavam nele; conversas e mensagens que já existem ficam como estão.
 export function juntarBackup(db, b) {
   return transacao(db, () => {
     const placas = (b.placas || []).map((r) => {
@@ -280,6 +342,7 @@ export function juntarBackup(db, b) {
       if (!m || typeof m.jid !== 'string' || typeof m.id !== 'string') throw new Error('mensagem inválida no arquivo');
       insM.run(m.jid, m.id, m.de_mim ? 1 : 0, Number(m.ts) || 0, String(m.texto ?? ''), m.midia_tipo ?? null, m.midia ?? null);
     }
+    juntarPedidos(db, b.pedidos || [], b.revendas || []);
   });
 }
 
@@ -327,5 +390,8 @@ export function conferir(db) {
   }
   const ruim = db.prepare('SELECT COUNT(*) AS n FROM placas WHERE NOT json_valid(doc)').get().n;
   if (ruim) return ruim + ' placas com dados ilegíveis';
+  const ruins = db.prepare(`SELECT COUNT(*) AS n FROM pedidos WHERE placa = '' OR coluna NOT IN ('consulta', 'retirada', 'pagamento', 'concluido')
+    OR typeof(custo) <> 'integer' OR typeof(pago) <> 'integer' OR typeof(repasse) NOT IN ('integer', 'null')`).get().n;
+  if (ruins) return ruins + ' pedidos com dados ilegíveis';
   return '';
 }
