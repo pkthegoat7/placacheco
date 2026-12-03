@@ -5,3 +5,5 @@ data/
 *.key
 target/
 dist/
+src-tauri/recursos/
+src-tauri/gen/
