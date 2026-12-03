@@ -1,9 +1,9 @@
-// Aba Conversas: lista, mensagens, envio manual e botão de cadastrar a placa no CRM.
+// Aba Conversas: lista, mensagens, envio manual e criação de pedido (placa) a partir da conversa.
 (function () {
   var CP = window.ControlePlacas, esc = CP.esc, $ = function (id) { return document.getElementById(id); };
   var LIMITE_ANEXO = 50 * 1024 * 1024;
-  var FILTROS = [['todas', 'Todas'], ['novas', 'Novas'], ['recebida', 'Recebidas'], ['consulta', 'Em consulta'], ['remocao', 'Em remoção'], ['concluidas', 'Concluídas'], ['arquivadas', 'Arquivadas']];
-  var st = { wa: { status: 'conectando' }, chats: [], jid: null, msgs: [], busca: '', armadoSair: false, enviando: false, filtro: 'todas', selecionando: false, marcadas: {}, anexo: null, pintado: { jid: null, itens: [], topo: '' } };
+  var FILTROS = [['todas', 'Todas'], ['novas', 'Sem placa'], ['consulta', 'Consulta'], ['retirada', 'Retirada'], ['pagamento', 'Pagamento'], ['concluido', 'Concluídas'], ['arquivadas', 'Arquivadas']];
+  var st = { wa: { status: 'conectando' }, chats: [], jid: null, msgs: [], busca: '', armadoSair: false, enviando: false, filtro: 'todas', selecionando: false, marcadas: {}, anexo: null, extras: {}, pintado: { jid: null, itens: [], topo: '' } };
   try { var salvo = localStorage.getItem('conversas-filtro'); if (FILTROS.some(function (f) { return f[0] === salvo; })) st.filtro = salvo; } catch (e) {}
 
   $('wa-view').innerHTML =
@@ -16,7 +16,7 @@
         '<div class="wa-thread" id="wa-thread" hidden>' +
           '<header class="wa-head"><button class="link wa-back" id="wa-voltar" type="button">‹ Conversas</button>' +
             '<div class="wa-who"><strong id="wa-nome"></strong><span class="small" id="wa-fone"></span></div>' +
-            '<button class="btn" id="wa-arquivar" type="button"></button><button class="btn primary" id="wa-levar" type="button">+ Cadastrar placa</button>' +
+            '<button class="btn" id="wa-arquivar" type="button"></button><button class="btn primary" id="wa-levar" type="button" title="Criar um pedido com a placa e o telefone desta conversa">+ Nova placa</button>' +
             '<div class="wa-linked" id="wa-linked"></div></header>' +
           '<div class="wa-msgs" id="wa-msgs" aria-live="polite"></div>' +
           '<div class="wa-anexo" id="wa-anexo" hidden></div><form class="wa-compose" id="wa-form"><input type="file" id="wa-arquivo" hidden><button class="btn" id="wa-anexar" type="button">Anexar</button><textarea id="wa-texto" rows="1" aria-label="Mensagem" placeholder="Escreva uma mensagem"></textarea><button class="btn primary" id="wa-enviar" type="submit">Enviar</button></form>' +
@@ -36,21 +36,22 @@
     var d = new Date(ts * 1000), hoje = new Date();
     return d.toDateString() === hoje.toDateString() ? d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit' }) + ' ' + d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' });
   }
-  function placasCadastradas() { var o = {}; CP.placas().forEach(function (r) { o[r.placa] = r; }); return o; }
+  function placasCadastradas() { var o = {}; CP.pedidos().forEach(function (r) { o[r.placa] = r; }); return o; }
   function destacar(texto) {
     var cad = placasCadastradas(), saida = '', ult = 0;
     window.acharPlacas(texto).forEach(function (a) {
       var p = a.placa;
-      saida += esc(texto.slice(ult, a.inicio)) + '<button class="wa-plate' + (cad[p] ? ' ok' : '') + '" type="button" data-placa="' + esc(p) + '" title="' + (cad[p] ? 'Já cadastrada. Clique para abrir a ficha.' : 'Cadastrar esta placa no CRM') + '">' + esc(a.original.toUpperCase()) + (cad[p] ? ' ✓' : ' +') + '</button>';
+      saida += esc(texto.slice(ult, a.inicio)) + '<button class="wa-plate' + (cad[p] ? ' ok' : '') + '" type="button" data-placa="' + esc(p) + '" title="' + (cad[p] ? 'Já tem pedido (' + esc(CP.nomeColuna(cad[p].coluna)) + '). Clique para abrir.' : 'Criar um pedido com esta placa') + '">' + esc(a.original.toUpperCase()) + (cad[p] ? ' ✓' : ' +') + '</button>';
       ult = a.fim;
     });
     return saida + esc(texto.slice(ult));
   }
   function levar(placa) {
     var c = chatAtual(); if (!c) return;
-    var ehNumero = /^\+?[\d\s()-]+$/.test(c.nome || '');
-    CP.abrirNova({ placas: placa || ultimaPlaca(), cliente: ehNumero ? '' : c.nome || '', telefone: c.telefone || '', jid: c.jid });
+    var ehNumero = /^\+?[\d\s()-]+$/.test(c.nome || ''), rv = CP.revendaPorFone(c.telefone);
+    CP.abrirNovo({ placa: placa || ultimaPlaca(), revenda: rv ? rv.nome : (ehNumero ? '' : c.nome || ''), telefone: c.telefone || '', jid: c.jid });
   }
+  CP.levarDaConversa = function () { if (chatAtual()) levar(''); else CP.abrirNovo({}); };
   function ultimaPlaca() {
     for (var i = st.msgs.length - 1; i >= 0; i--) {
       var a = window.acharPlacas(st.msgs[i].texto);
@@ -89,7 +90,7 @@
   function placasPorChat() {
     var porJid = {}, porFone = {}, saida = {};
     st.chats.forEach(function (c) { porJid[c.jid] = true; var k = chaveFone(c.telefone); if (k && !porFone[k]) porFone[k] = c.jid; });
-    CP.placas().forEach(function (r) {
+    CP.pedidos().forEach(function (r) {
       var jid = r.jid && porJid[r.jid] ? r.jid : porFone[chaveFone(r.telefone)];
       if (jid) (saida[jid] = saida[jid] || []).push(r);
     });
@@ -100,20 +101,19 @@
     if (c.arquivada) return false;
     if (f === 'todas') return true;
     if (f === 'novas') return !placas.length;
-    if (f === 'concluidas') return placas.length > 0 && placas.every(function (r) { return r.etapa === 'removida' || r.etapa === 'cancelada'; });
-    return placas.some(function (r) { return r.etapa === f; });
+    if (f === 'concluido') return placas.length > 0 && placas.every(function (r) { return r.coluna === 'concluido'; });
+    return placas.some(function (r) { return r.coluna === f; });
   }
   function etiqueta(c, placas) {
     if (c.arquivada) return 'Arquivada';
     if (!placas.length) return '';
-    var abertas = placas.filter(function (r) { return r.etapa !== 'removida' && r.etapa !== 'cancelada'; });
+    var abertas = placas.filter(function (r) { return r.coluna !== 'concluido'; });
     var r = (abertas.length ? abertas : placas)[0];
-    return CP.fmtPlate(r.placa) + ' · ' + CP.nomeEtapa(r.etapa) + (placas.length > 1 ? ' +' + (placas.length - 1) : '');
+    return CP.fmtPlate(r.placa) + ' · ' + CP.curtoColuna(r.coluna) + (placas.length > 1 ? ' +' + (placas.length - 1) : '');
   }
   function desenharFiltros(mapa) {
     $('wa-filtros').innerHTML = FILTROS.map(function (f) {
       var n = st.chats.filter(function (c) { return entraNoFiltro(c, mapa[c.jid] || [], f[0]); }).length;
-      if (f[0] === 'recebida' && !n && st.filtro !== 'recebida') return '';
       return '<button class="chip" type="button" data-filtro="' + f[0] + '" aria-pressed="' + (st.filtro === f[0]) + '">' + esc(f[1]) + '<b>' + n + '</b></button>';
     }).join('');
   }
@@ -148,7 +148,7 @@
     $('wa-fone').textContent = c.nome ? c.telefone || '' : '';
     var ligadas = placasPorChat()[c.jid] || [];
     $('wa-arquivar').textContent = c.arquivada ? 'Tirar do arquivo' : 'Arquivar';
-    $('wa-linked').innerHTML = ligadas.map(function (r) { return '<span class="wa-chip"><button class="plate" type="button" data-editar-id="' + esc(r.id) + '" title="Editar placa">' + CP.placaHtml(r.placa) + '</button> ' + esc(CP.nomeEtapa(r.etapa)) + (r.etapa === 'consulta' ? '<span class="resp"><button class="resp-btn" type="button" data-resp-id="' + esc(r.id) + '" data-v="" aria-pressed="' + (r.resposta !== 'confirmou') + '">Sem resposta</button><button class="resp-btn sim" type="button" data-resp-id="' + esc(r.id) + '" data-v="confirmou" aria-pressed="' + (r.resposta === 'confirmou') + '">Confirmou</button></span>' : '') + '</span>'; }).join('');
+    $('wa-linked').innerHTML = ligadas.map(function (r) { return '<span class="wa-chip"><button class="plate" type="button" data-editar-id="' + esc(r.id) + '" title="Abrir o pedido desta placa">' + CP.placaHtml(r.placa) + '</button> ' + esc(CP.nomeColuna(r.coluna)) + '</span>'; }).join('');
     var topo = st.msgs.length ? '<div class="wa-antigas" id="wa-topo"><button class="link" type="button" data-antigas="1">Buscar mensagens mais antigas</button>' + (st.avisoAntigas ? '<span class="small">' + esc(st.avisoAntigas) + '</span>' : '') + '</div>' : '';
     // Só acrescenta o que é novo, para um áudio tocando não ser interrompido quando chega mensagem.
     var itens = st.msgs.map(htmlMensagem), p = st.pintado;
@@ -179,7 +179,10 @@
     return '<div class="wa-msg ' + (m.de_mim ? 'eu' : 'cli') + (m.pendente ? ' pendente' : '') + '">' + corpo + (texto ? '<span class="wa-txt">' + destacar(texto) + '</span>' : '') + '<time class="wa-time">' + hora(m.ts) + (m.pendente ? ' <span title="Sendo gravada neste computador." aria-label="Gravando">🕓</span>' : '') + '</time></div>';
   }
   function carregarChats() {
-    return get('/api/chats').then(function (l) { st.chats = l; desenharLista(); desenharStatus(); document.dispatchEvent(new Event('chats-mudou')); });
+    return get('/api/chats').then(function (l) {
+      // Conversa aberta pelo cartão que ainda não tem mensagens fica na lista até chegar a primeira.
+      Object.keys(st.extras).forEach(function (j) { if (l.some(function (c) { return c.jid === j; })) delete st.extras[j]; else l = l.concat(st.extras[j]); });
+      st.chats = l; desenharLista(); desenharStatus(); document.dispatchEvent(new Event('chats-mudou')); });
   }
   function carregarMsgs() {
     if (!st.jid) return Promise.resolve();
@@ -254,16 +257,27 @@
     var c = chatDaPlaca(r);
     return c ? { ts: c.ultima_cliente_ts || 0, naoLidas: c.nao_lidas || 0 } : null;
   };
+  function vincular(r, jid) { if (r.id && r.jid !== jid) CP.atualizar(r.id, { jid: jid }).catch(function () {}); }
   CP.abrirConversa = function (r) {
     var c = chatDaPlaca(r);
-    if (!c) { CP.toast('Não achei a conversa deste cliente. Confira o WhatsApp na placa ou procure na aba Conversas.'); return; }
-    if (r.jid !== c.jid) CP.patch(r.id, { jid: c.jid });
-    CP.irParaConversas();
-    abrir(c.jid);
+    if (c) { vincular(r, c.jid); CP.irParaConversas(); abrir(c.jid); return; }
+    if (!chaveFone(r.telefone)) { CP.toast('Esta placa não tem telefone. Clique no cartão e coloque o WhatsApp da revenda.'); return; }
+    get('/api/whatsapp/resolver?telefone=' + encodeURIComponent(String(r.telefone).replace(/\D/g, ''))).then(function (j) {
+      if (!j || !j.jid) throw {};
+      vincular(r, j.jid);
+      if (!st.chats.some(function (x) { return x.jid === j.jid; })) {
+        st.extras[j.jid] = { jid: j.jid, nome: r.revenda || '', telefone: CP.fmtFone(r.telefone), ultima_ts: Math.floor(Date.now() / 1000), ultima_txt: 'Conversa nova', nao_lidas: 0 };
+        st.chats = st.chats.concat(st.extras[j.jid]);
+      }
+      CP.irParaConversas(); abrir(j.jid);
+    }).catch(function (x) {
+      if (x && x.status === 401) return;
+      CP.toast(x && x.status === 404 ? 'Não achei este telefone no WhatsApp. Confira o número no cartão.' : 'Não consegui abrir a conversa agora. Confira se o WhatsApp está conectado.');
+    });
   };
 
   /* Eventos da tela */
-  $('wa-linked').addEventListener('click', function (e) { var ed = e.target.closest('[data-editar-id]'); if (ed) { CP.editar(ed.getAttribute('data-editar-id')); return; } var b = e.target.closest('[data-resp-id]'); if (b) CP.definirResposta(b.getAttribute('data-resp-id'), b.getAttribute('data-v')); });
+  $('wa-linked').addEventListener('click', function (e) { var ed = e.target.closest('[data-editar-id]'); if (ed) CP.editar(ed.getAttribute('data-editar-id')); });
   $('wa-list').addEventListener('click', function (e) {
     var b = e.target.closest('[data-jid]'); if (!b) return;
     var jid = b.getAttribute('data-jid');
@@ -348,15 +362,13 @@
     st.armadoSair = false;
     post('/api/whatsapp/desconectar', {}).catch(function () {});
   });
-  document.addEventListener('placas-mudou', function () { desenharLista(); desenharConversa(); });
+  document.addEventListener('pedidos-mudou', function () { desenharLista(); desenharConversa(); });
 
   /* Eventos do servidor */
+  // O primeiro aviso do servidor pode chegar antes deste arquivo carregar, então a situação também é pedida aqui.
+  function carregarStatus() { return get('/api/whatsapp').then(function (w) { st.wa = w; desenharStatus(); }).catch(function () {}); }
   // A conexão de eventos é refeita depois de digitar a senha: os ouvintes são ligados de novo a cada vez.
   function ligar(ev) {
-  ev.addEventListener('placa-auto', function (e) {
-    var l = JSON.parse(e.data).placas.map(CP.fmtPlate);
-    CP.toast(l.length === 1 ? 'Placa ' + l[0] + ' cadastrada automaticamente.' : l.length + ' placas cadastradas automaticamente: ' + l.join(', ') + '.');
-  });
   ev.addEventListener('whatsapp', function (e) { st.wa = JSON.parse(e.data); desenharStatus(); });
   ev.addEventListener('mensagens', function (e) {
     var d = JSON.parse(e.data);
@@ -366,8 +378,6 @@
       if (d.jids.indexOf(st.jid) >= 0 && !$('wa-view').hidden && document.visibilityState === 'visible') post('/api/lida', { jid: st.jid }).catch(function () {});
     }
   });
-  // O primeiro aviso do servidor pode chegar antes deste arquivo carregar, então a situação também é pedida aqui.
-  function carregarStatus() { return get('/api/whatsapp').then(function (w) { st.wa = w; desenharStatus(); }).catch(function () {}); }
   ev.addEventListener('open', function () { carregarChats().catch(function () {}); carregarStatus(); carregarMsgs().catch(function () {}); });
   }
   ligar(window.eventosControle);
