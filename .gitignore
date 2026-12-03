@@ -1,0 +1,7 @@
+node_modules/
+app/node.exe
+data/
+*.db*
+*.key
+target/
+dist/

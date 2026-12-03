@@ -1,0 +1,181 @@
+<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<title>CRM Placas</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="/style.css">
+</head><body>
+
+<div class="login" id="login" hidden>
+  <div class="login-box">
+    <div class="brand"><span class="brand-logo" aria-hidden="true"><svg viewBox="0 0 64 64"><rect x="5" y="13" width="54" height="38" rx="7" fill="none" stroke="#fff" stroke-width="4"/><path d="M12 13h40a7 7 0 0 1 7 7v4H5v-4a7 7 0 0 1 7-7z" fill="#fff" stroke="none"/><path d="M22 37.5l7 7 13.5-14" fill="none" stroke="#bcd0ff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg></span><div class="brand-txt"><b>CRM Placas</b><small>Seus dados ficam neste computador</small></div></div>
+    <div id="porta" class="porta"></div>
+  </div>
+</div>
+
+<div class="app" id="app">
+  <aside class="side" id="side" aria-label="Menu">
+    <div class="brand">
+      <span class="brand-logo" aria-hidden="true"><svg viewBox="0 0 64 64"><rect x="5" y="13" width="54" height="38" rx="7" fill="none" stroke="#fff" stroke-width="4"/><path d="M12 13h40a7 7 0 0 1 7 7v4H5v-4a7 7 0 0 1 7-7z" fill="#fff" stroke="none"/><path d="M22 37.5l7 7 13.5-14" fill="none" stroke="#bcd0ff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      <div class="brand-txt"><b>CRM Placas</b><small>Remoção de restrições</small></div>
+    </div>
+    <nav class="nav" id="nav"></nav>
+    <div class="side-foot">
+      <button class="nuvem" id="nuvem" type="button" title="Ver as cópias de segurança"></button>
+      <button class="wa-pill" id="wa-pill" type="button"></button>
+      <div class="conta" id="conta"></div>
+      <button class="side-btn" id="btn-backup" type="button"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="6" rx="7.5" ry="2.8"/><path d="M4.5 6v6c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8V6M4.5 12v6c0 1.5 3.4 2.8 7.5 2.8s7.5-1.3 7.5-2.8v-6"/></svg><span>Backup</span></button>
+      <button class="side-btn" id="btn-senha" type="button"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10.5" width="14" height="9.5" rx="2"/><path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/></svg><span>Senha</span></button>
+      <button class="side-btn" id="btn-tema" type="button"></button>
+      <button class="side-btn" id="btn-sair" type="button"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h4.5A1.5 1.5 0 0 1 20 5.5v13a1.5 1.5 0 0 1-1.5 1.5H14M10 16l-4-4 4-4M6 12h10"/></svg><span>Bloquear</span></button>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <div class="main">
+    <header class="topbar">
+      <button class="icon-btn menu-btn" id="btn-menu" type="button" aria-label="Abrir menu"><svg class="ico" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></svg></button>
+      <div class="page-h"><h1 id="page-title">Painel</h1><p id="page-sub"></p></div>
+      <div class="busca-global">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4.2-4.2"/></svg>
+        <input type="search" id="gq" autocomplete="off" aria-label="Buscar placa, cliente ou telefone" placeholder="Buscar placa, cliente ou telefone">
+        <div class="gres" id="gres" hidden></div>
+      </div>
+      <div class="top-actions">
+        <button class="btn" id="btn-csv" type="button" title="Baixar todas as placas em uma planilha"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11M7.5 10.5L12 15l4.5-4.5M5 19h14"/></svg><span>Planilha</span></button>
+        <button class="btn primary" id="btn-new" type="button"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span>Nova placa</span></button>
+      </div>
+    </header>
+    <div class="notice" id="notice" hidden></div>
+    <main id="view"></main>
+    <section id="wa-view" hidden></section>
+  </div>
+</div>
+
+<dialog id="ficha" class="drawer" aria-labelledby="ficha-titulo"><div id="ficha-body"></div></dialog>
+
+<dialog id="dlg">
+  <form class="form" id="frm" novalidate>
+    <h2 id="frm-title">Nova placa</h2>
+    <div class="grid">
+      <div class="field wide">
+        <label for="f-placas" id="f-placas-lbl">Placa ou várias placas</label>
+        <textarea id="f-placas" rows="2" placeholder="Cole aqui a mensagem do cliente. As placas são encontradas sozinhas."></textarea>
+        <div class="pl-previa" id="f-placas-img"></div><p class="hint" id="f-placas-hint" aria-live="polite"></p>
+      </div>
+      <div class="field"><label for="f-cliente">Cliente</label><input type="text" id="f-cliente" list="l-cliente" autocomplete="off"><datalist id="l-cliente"></datalist></div>
+      <div class="field"><label for="f-telefone">WhatsApp</label><input type="tel" id="f-telefone" autocomplete="off" placeholder="(11) 90000-0000"></div>
+      <div class="field"><label for="f-restricao">Restrição</label><select id="f-restricao"><option value="">Selecione</option><option value="Web">Web</option><option value="WS">WS</option></select></div>
+      <div class="field"><label for="f-etapa">Etapa</label><select id="f-etapa"></select></div>
+      <div class="field"><label for="f-recebida">Placa recebida em</label><input type="date" id="f-recebida"></div>
+      <div class="field"><label for="f-removida">Restrição removida em</label><input type="date" id="f-removida"></div>
+      <div class="field"><label for="f-andamento">Andamento da remoção</label><select id="f-andamento"><option value="">Não informado</option><option value="aberto">Em aberto</option><option value="andamento">Em andamento</option></select></div>
+      <div class="field"><label for="f-motivo">Motivo (se não fechou)</label><input type="text" id="f-motivo" maxlength="300" autocomplete="off" placeholder="Ex.: sem restrição, cliente desistiu"></div>
+    </div>
+    <fieldset>
+      <legend>Eu recebo</legend>
+      <div class="grid">
+        <div class="field"><label for="f-cobrado">Valor cobrado (R$)</label><input type="text" inputmode="decimal" id="f-cobrado" autocomplete="off" placeholder="0,00"></div>
+        <div class="field"><label for="f-pag">Pagamento do cliente</label><select id="f-pag"><option value="nao">Não pagou</option><option value="parte">Pagou parte</option><option value="tudo">Pagou tudo</option></select></div>
+        <div class="field" id="f-pag-extra"><label for="f-pag-valor">Quanto já pagou (R$)</label><input type="text" inputmode="decimal" id="f-pag-valor" autocomplete="off" placeholder="0,00"></div>
+        <div class="field" id="f-pag-forma-box"><label for="f-pag-forma">Forma do pagamento novo</label><select id="f-pag-forma"><option value="pix">Pix</option><option value="dinheiro">Dinheiro</option><option value="cartao">Cartão</option><option value="transferencia">Transferência</option></select></div>
+        <p class="hint field wide" id="f-pag-hint" aria-live="polite"></p>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Quem removeu recebe</legend>
+      <div class="grid">
+        <div class="field"><label for="f-parceiro">Quem removeu</label><input type="text" id="f-parceiro" list="l-parceiro" autocomplete="off"><datalist id="l-parceiro"></datalist></div>
+        <div class="field"><label for="f-repasse">Valor do repasse (R$)</label><input type="text" inputmode="decimal" id="f-repasse" autocomplete="off" placeholder="0,00"></div>
+        <label class="check"><input type="checkbox" id="f-repassado"> Já repassei</label>
+        <div class="field"><label for="f-custo">Custo da consulta (R$)</label><input type="text" inputmode="decimal" id="f-custo" autocomplete="off" placeholder="0,00"></div>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>Revendedor (se a placa veio de um)</legend>
+      <div class="grid">
+        <div class="field"><label for="f-revendedor">Nome do revendedor</label><input type="text" id="f-revendedor" list="l-revendedor" autocomplete="off"><datalist id="l-revendedor"></datalist></div>
+        <div class="field"><label for="f-comissao">Vou pagar a ele (R$)</label><input type="text" inputmode="decimal" id="f-comissao" autocomplete="off" placeholder="0,00"></div>
+        <label class="check"><input type="checkbox" id="f-comissao-paga"> Já paguei o revendedor</label>
+      </div>
+    </fieldset>
+    <div class="field"><label for="f-obs">Observações</label><textarea id="f-obs" rows="2"></textarea></div>
+    <p class="error" id="f-erro" role="alert" hidden></p>
+    <div class="form-foot">
+      <button class="btn danger" id="f-del" type="button" hidden>Excluir placa</button>
+      <div class="row" style="margin-left:auto">
+        <button class="btn" id="f-cancel" type="button">Cancelar</button>
+        <button class="btn primary" id="f-save" type="submit">Salvar</button>
+      </div>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-consulta" aria-labelledby="cs-titulo">
+  <form class="form" id="cs-form" novalidate>
+    <div class="ficha-tit"><h2 id="cs-titulo">Enviar para consulta</h2><button class="icon-btn" type="button" data-fechar aria-label="Fechar"><svg class="ico" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <p class="hint" id="cs-resumo"></p>
+    <div class="field">
+      <label for="cs-busca">Enviar para (contato ou grupo do despachante)</label>
+      <input type="search" id="cs-busca" autocomplete="off" placeholder="Buscar contato ou grupo">
+      <select id="cs-destino" aria-label="Contato ou grupo escolhido"></select>
+      <p class="hint" id="cs-destino-hint" aria-live="polite"></p>
+    </div>
+    <div class="field"><label for="cs-texto">Mensagem (você pode mudar antes de enviar)</label><textarea id="cs-texto" rows="9" maxlength="4096"></textarea></div>
+    <p class="aviso-wa" id="cs-wa" role="status" hidden></p>
+    <p class="error" id="cs-erro" role="alert" hidden></p>
+    <div class="form-foot">
+      <div class="row" style="margin-left:auto">
+        <button class="btn" type="button" data-fechar>Cancelar</button>
+        <button class="btn primary" id="cs-enviar" type="submit">Enviar pelo WhatsApp</button>
+      </div>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-copy">
+  <div class="form">
+    <h2>Copie o texto</h2>
+    <p class="hint">O navegador não deixou copiar sozinho. Selecione o texto abaixo e copie.</p>
+    <textarea id="copy-box" rows="8" readonly></textarea>
+    <div class="form-foot"><button class="btn" id="copy-close" type="button" style="margin-left:auto">Fechar</button></div>
+  </div>
+</dialog>
+<dialog id="dlg-backup" aria-labelledby="bk-titulo">
+  <div class="form">
+    <div class="ficha-tit"><h2 id="bk-titulo">Backup</h2><button class="icon-btn" type="button" data-fechar aria-label="Fechar"><svg class="ico" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <p class="hint">Todos os seus dados ficam neste computador. O CRM faz sozinho uma cópia completa por dia (guarda as 14 últimas). Para se proteger se o computador estragar, escolha também uma pasta em outro disco ou num pendrive.</p>
+    <div class="bk-status" id="bk-status"></div>
+    <section class="bk-sec">
+      <h3>Onde guardar as cópias</h3>
+      <div class="bk-pasta"><span class="small">Neste computador:</span><code id="bk-pasta"></code><button class="link" id="bk-copiar" type="button">Copiar endereço</button></div>
+      <div class="bk-pasta"><span class="small">Outro disco ou pendrive:</span><code id="bk-externa">nenhuma escolhida</code></div>
+      <div class="row"><button class="btn" id="bk-escolher-pasta" type="button">Escolher pasta…</button><button class="link" id="bk-tirar-pasta" type="button" hidden>Parar de copiar para lá</button></div>
+    </section>
+    <section class="bk-sec">
+      <h3>Fazer uma cópia agora</h3>
+      <div class="row"><button class="btn primary" id="bk-agora" type="button">Fazer cópia agora</button><span class="small" id="bk-resumo"></span></div>
+      <p class="hint">Também dá para <button class="link" id="bk-baixar" type="button">baixar um arquivo de backup</button> no formato que abre em qualquer versão do CRM Placas.</p>
+    </section>
+    <section class="bk-sec">
+      <h3>Restaurar</h3>
+      <p class="hint">Escolha uma cópia da lista ou um arquivo. Antes de restaurar, o CRM guarda uma cópia de como está agora, então dá para voltar atrás.</p>
+      <ul class="bk-lista" id="bk-lista"></ul>
+      <input type="file" id="bk-arquivo" accept=".db,.gz,.json" hidden>
+      <div class="row"><button class="btn" id="bk-escolher" type="button">Escolher arquivo…</button></div>
+      <div class="bk-confere" id="bk-confere" hidden></div>
+    </section>
+    <p class="error" id="bk-erro" role="alert" hidden></p>
+  </div>
+</dialog>
+<dialog id="dlg-senha" aria-labelledby="sn-titulo">
+  <div class="form">
+    <div class="ficha-tit"><h2 id="sn-titulo">Senha do CRM</h2><button class="icon-btn" type="button" data-fechar aria-label="Fechar"><svg class="ico" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button></div>
+    <div id="sn-corpo"></div>
+  </div>
+</dialog>
+<div id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="/detecta-placa.js"></script>
+<script src="/app.js"></script>
+<script src="/conversas.js"></script>
+</body></html>
