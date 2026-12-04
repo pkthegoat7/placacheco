@@ -1,4 +1,4 @@
-// Testes do CRM Placas Kanban (só dados fictícios). Rodar:  app\node.exe --test testes\testar.mjs
+// Testes do PlacaCheco (só dados fictícios). Rodar:  app\node.exe --test testes\testar.mjs
 // Usam pastas temporárias, sem WhatsApp; nunca tocam a pasta de dados real.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -14,6 +14,7 @@ import * as B from '../app/banco.mjs';
 import * as BK from '../app/backup.mjs';
 import * as S from '../app/seguranca.mjs';
 import * as P from '../app/pedidos.mjs';
+import * as M from '../app/migrar.mjs';
 import '../app/public/detecta-placa.js';
 
 const AQUI = path.dirname(fileURLToPath(import.meta.url));
@@ -194,6 +195,86 @@ test('backup .db consistente, rotação, pasta externa indisponível e conferên
   db.close();
 });
 
+test('cópia antes de atualizar: roda com o servidor fechado, não conta como backup do dia e falha com código de erro', async () => {
+  const DATA = pastaNova('atualizar');
+  const arq = path.join(DATA, B.ARQ_BANCO);
+  const rodar = (pasta) => new Promise((pronto) => spawn(process.execPath, ['--disable-warning=ExperimentalWarning', path.join(AQUI, '..', 'app', 'antes-de-atualizar.mjs')], { env: { ...process.env, CRM_DATA: pasta }, stdio: 'ignore' }).on('exit', pronto));
+  assert.equal(await rodar(DATA), 0, 'sem banco ainda: nada a copiar');
+  assert.ok(!fs.existsSync(arq));
+  B.criarVazio(arq);
+  assert.equal(await rodar(DATA), 0);
+  const db = B.abrir(arq);
+  const [copia] = BK.listar(db, DATA);
+  assert.match(copia.nome, /^placacheco-antes-de-atualizar-.*\.db$/);
+  assert.equal(copia.tipo, 'atualizacao');
+  assert.ok(BK.precisaBackupAutomatico(db));
+  db.close();
+  fs.writeFileSync(arq, 'estragado');
+  assert.notEqual(await rodar(DATA), 0);
+});
+
+// Pasta de dados como a do programa antigo, com o banco ainda só no -wal (como fica se ele cair sem fechar).
+function dadosAntigos() {
+  const viva = pastaNova('antigo-vivo'), antiga = pastaNova('antigo');
+  const arq = path.join(viva, M.BANCO_ANTIGO);
+  B.criarVazio(arq);
+  const db = B.abrir(arq);
+  db.exec('PRAGMA wal_autocheckpoint = 0');
+  P.criar(db, { placa: 'OLD1A23', coluna: 'consulta' }, { nome: 'Você' });
+  B.gravarMeta(db, 'empresa', 'Empresa Teste');
+  for (const s of ['', '-wal']) fs.copyFileSync(arq + s, path.join(antiga, M.BANCO_ANTIGO + s));
+  db.close();
+  for (const [nome, texto] of [['auth/creds.json', '{"teste":1}'], ['midia/foto', 'x'], ['backups/crm-placas-kanban-auto-2026-01-02_030405.db', 'cópia velha'], ['despachante.json', '{}'], ['logs/crm-2026-01-01.log', 'log'], ['RECUPERAR-SENHA.txt', 'codigo']]) {
+    const f = path.join(antiga, nome);
+    fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, texto);
+  }
+  return antiga;
+}
+const retrato = (pasta) => fs.readdirSync(pasta, { recursive: true }).sort().map((n) => { const s = fs.statSync(path.join(pasta, n)); return s.isFile() ? `${n}:${s.size}:${s.mtimeMs}` : n; });
+const pedidosDe = (DATA) => { const db = B.abrir(path.join(DATA, B.ARQ_BANCO)); try { return P.lista(db).pedidos.map((p) => p.placa); } finally { db.close(); } };
+
+test('dados do programa antigo: copiados inteiros (com o -wal), sem mexer no original e só uma vez', () => {
+  const antiga = dadosAntigos(), antes = retrato(antiga);
+  const DATA = pastaNova('novo');
+  for (const n of ['logs', 'midia', 'backups']) fs.mkdirSync(path.join(DATA, n)); // o servidor já cria estas
+  assert.ok(M.precisaCopiar(antiga, DATA));
+  assert.equal(M.copiarDados(antiga, DATA).empresa, 'Empresa Teste');
+  assert.deepEqual(retrato(antiga), antes, 'a pasta antiga fica exatamente como estava');
+  assert.deepEqual(pedidosDe(DATA), ['OLD1A23']);
+  assert.equal(fs.readFileSync(path.join(DATA, 'auth', 'creds.json'), 'utf8'), '{"teste":1}');
+  for (const n of ['midia/foto', 'despachante.json', 'backups/crm-placas-kanban-auto-2026-01-02_030405.db']) assert.ok(fs.existsSync(path.join(DATA, n)), n);
+  for (const n of ['RECUPERAR-SENHA.txt', 'logs/crm-2026-01-01.log', '.copiando', M.BANCO_ANTIGO]) assert.ok(!fs.existsSync(path.join(DATA, n)), n);
+  assert.ok(!M.precisaCopiar(antiga, DATA));
+  const db = B.abrir(path.join(DATA, B.ARQ_BANCO));
+  const velha = BK.listar(db, DATA).find((a) => a.nome.startsWith('crm-placas-kanban-auto-'));
+  assert.equal(velha.tipo, 'automatico', 'cópia antiga continua na lista');
+  // cópias que ficaram na subpasta externa com o nome antigo
+  const pendrive = pastaNova('pendrive'), nome = 'crm-placas-kanban-manual-2026-01-02_030405.db';
+  fs.mkdirSync(path.join(pendrive, 'CRM Placas Kanban backup'));
+  fs.writeFileSync(path.join(pendrive, 'CRM Placas Kanban backup', nome), 'x');
+  B.gravarMeta(db, 'backup_pasta', pendrive);
+  assert.equal(BK.listar(db, DATA).find((a) => a.nome === nome).onde, 'externa-antiga');
+  assert.ok(BK.caminhoDaLista(db, DATA, 'externa-antiga', nome));
+  db.close();
+});
+
+test('cópia interrompida ou com defeito: não cria banco novo e tenta de novo depois', () => {
+  const antiga = dadosAntigos();
+  const DATA = pastaNova('interrompido');
+  // sobra de uma tentativa que parou no meio, antes de o banco entrar
+  fs.mkdirSync(path.join(DATA, '.copiando'), { recursive: true });
+  fs.mkdirSync(path.join(DATA, 'auth')); fs.writeFileSync(path.join(DATA, 'auth', 'creds.json'), 'meia cópia');
+  const bom = fs.readFileSync(path.join(antiga, M.BANCO_ANTIGO));
+  fs.writeFileSync(path.join(antiga, M.BANCO_ANTIGO), 'estragado'); fs.rmSync(path.join(antiga, M.BANCO_ANTIGO + '-wal'));
+  assert.throws(() => M.copiarDados(antiga, DATA));
+  assert.ok(!fs.existsSync(path.join(DATA, B.ARQ_BANCO)));
+  assert.ok(M.precisaCopiar(antiga, DATA));
+  fs.writeFileSync(path.join(antiga, M.BANCO_ANTIGO), bom);
+  M.copiarDados(antiga, DATA);
+  assert.equal(fs.readFileSync(path.join(DATA, 'auth', 'creds.json'), 'utf8'), '{"teste":1}');
+  assert.ok(fs.readdirSync(DATA).some((n) => n.startsWith('auth.antes-da-copia-')), 'o que já estava lá não é apagado');
+});
+
 /* ---------- Ponta a ponta: o servidor de verdade, numa porta e pasta de teste ---------- */
 const NODE = process.execPath;
 function iniciarServidor(DATA, porta, extra = {}) {
@@ -227,6 +308,28 @@ function cliente(porta) {
 }
 const pedir = (porta, caminho, headers) => new Promise((r, e) => { http.get({ host: '127.0.0.1', port: porta, path: caminho, headers }, (res) => { res.resume(); r(res.statusCode); }).on('error', e); });
 
+test('ponta a ponta: a primeira abertura copia os dados antigos e avisa o programa da janela', { timeout: 60000 }, async () => {
+  const antiga = dadosAntigos(), DATA = pastaNova('e2e-copia'), porta = 37500 + (process.pid % 2000);
+  const srv = iniciarServidor(DATA, porta, { CRM_DATA_ANTIGA: antiga });
+  try {
+    await esperar(() => srv.log().includes('CRM-PRONTO'));
+    assert.match(srv.log(), /CRM-COPIANDO[\s\S]*CRM-COPIADO[\s\S]*CRM-PRONTO/);
+    assert.deepEqual(pedidosDe(DATA), ['OLD1A23']);
+  } finally { await fechar(srv); }
+  const outra = iniciarServidor(DATA, porta, { CRM_DATA_ANTIGA: antiga });
+  try {
+    await esperar(() => outra.log().includes('CRM-PRONTO'));
+    assert.doesNotMatch(outra.log(), /CRM-COPIANDO/);
+  } finally { await fechar(outra); }
+  // banco antigo com defeito: sai com erro, sem criar um vazio
+  fs.writeFileSync(path.join(antiga, M.BANCO_ANTIGO), 'estragado'); fs.rmSync(path.join(antiga, M.BANCO_ANTIGO + '-wal'), { force: true });
+  const vazia = pastaNova('e2e-copia-ruim');
+  const ruim = iniciarServidor(vazia, porta, { CRM_DATA_ANTIGA: antiga });
+  assert.equal(await new Promise((r) => ruim.once('exit', r)), 1);
+  assert.match(ruim.log(), /CRM-ERRO-COPIA /);
+  assert.ok(!fs.existsSync(path.join(vazia, B.ARQ_BANCO)));
+});
+
 test('ponta a ponta: instalação nova, senha, pedidos, eventos, backup e restauração', { timeout: 120000 }, async () => {
   const DATA = pastaNova('e2e');
   const porta = 35000 + (process.pid % 2000);
@@ -242,6 +345,7 @@ test('ponta a ponta: instalação nova, senha, pedidos, eventos, backup e restau
     assert.equal(await pedir(porta, '/api/sessao', { Host: 'outro.site' }), 403);
     assert.equal((await fetch(`http://127.0.0.1:${porta}/api/senha/criar`, { method: 'POST', headers: { Origin: 'http://outro.site' }, body: '{}' })).status, 403);
     assert.equal(await pedir(porta, '/'), 200);
+    assert.match((await fetch(`http://127.0.0.1:${porta}/`)).headers.get('content-security-policy'), /default-src 'self';.*connect-src 'self' http:\/\/ipc\.localhost;/);
     assert.equal(await pedir(porta, '/detecta-placa.js'), 200);
     for (const fora of ['/../server.mjs', '/%2e%2e/server.mjs', '/..%2fserver.js', '/server.mjs', '/nao-existe.js']) assert.notEqual(await pedir(porta, fora), 200, fora);
     for (const url of ['/api/pedidos', '/api/revendas', '/api/whatsapp/resolver?telefone=31999990000']) assert.equal((await c.chamar('GET', url)).status, 401, url);
@@ -288,7 +392,7 @@ test('ponta a ponta: instalação nova, senha, pedidos, eventos, backup e restau
     const bk = await c.chamar('POST', '/api/backup/agora', {});
     assert.equal(bk.status, 200); assert.equal(bk.corpo.pedidos, 2);
     const nomeBk = path.basename(bk.corpo.arquivo);
-    assert.match(nomeBk, /^crm-placas-kanban-manual-/);
+    assert.match(nomeBk, /^placacheco-manual-/);
     assert.deepEqual((await c.chamar('POST', '/api/pedidos/excluir', { id: p1.id })).corpo, { ok: true });
     assert.equal((await c.chamar('GET', '/api/pedidos')).corpo.pedidos.length, 1);
     const prev = await c.chamar('POST', `/api/restaurar-copia?onde=padrao&nome=${encodeURIComponent(nomeBk)}`);

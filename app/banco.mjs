@@ -1,10 +1,10 @@
-// Banco local do CRM Placas Kanban (SQLite, só neste computador).
+// Banco local do PlacaCheco (SQLite, só neste computador).
 // Regras: registrar_mensagens, mover_chat, cadastrar_placas_auto, registrar_atividade e o registro automático
 // das mudanças de placas. Toda escrita que mexe em mais de uma linha roda dentro de uma transação.
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 
-export const ARQ_BANCO = 'crm-placas-kanban.db';
+export const ARQ_BANCO = 'placacheco.db';
 
 export const SCHEMA = `
   CREATE TABLE IF NOT EXISTS meta (chave TEXT PRIMARY KEY, valor TEXT NOT NULL);

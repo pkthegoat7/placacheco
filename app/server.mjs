@@ -1,4 +1,4 @@
-// CRM Placas Kanban: servidor local. Os dados ficam todos neste computador (banco SQLite crm-placas-kanban.db);
+// PlacaCheco: servidor local. Os dados ficam todos neste computador (banco SQLite placacheco.db);
 // o WhatsApp roda aqui também. Escuta só neste computador (127.0.0.1). Mensagens saem apenas quando você clica em Enviar.
 import http from 'node:http';
 import fs from 'node:fs';
@@ -19,13 +19,14 @@ import * as B from './banco.mjs';
 import * as P from './pedidos.mjs';
 import * as BK from './backup.mjs';
 import * as S from './seguranca.mjs';
+import * as M from './migrar.mjs';
 import './public/detecta-placa.js';
 
 const gzip = promisify(zlib.gzip);
 const PORT = Number(process.env.CRM_PORT) || 3428;
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
 // Os dados ficam fora da pasta do programa: atualizar ou desinstalar nunca mexe neles.
-const DATA = process.env.CRM_DATA || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'CRM Placas Kanban', 'data');
+const DATA = process.env.CRM_DATA || path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'PlacaCheco', 'data');
 const TESTE = process.env.CRM_TESTE === '1';
 const SEM_WHATSAPP = process.env.CRM_SEM_WHATSAPP === '1';
 const AUTH = path.join(DATA, 'auth');
@@ -437,7 +438,7 @@ async function conectar() {
   if (minha !== geracao) return;
   sock = makeWASocket({
     auth: state, ...(version ? { version } : {}),
-    browser: Browsers.windows('CRM Placas Kanban'),
+    browser: Browsers.windows('PlacaCheco'),
     logger: pino({ level: 'silent' }),
     markOnlineOnConnect: false, // o celular continua recebendo notificações
     syncFullHistory: true,
@@ -592,7 +593,7 @@ function restaurarBanco(arquivo, temPedidos) {
 function escolherPasta() {
   return new Promise((pronto) => {
     if (TESTE) return pronto(process.env.CRM_TESTE_PASTA || '');
-    const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description='Escolha onde guardar as cópias do CRM Placas Kanban (outro disco ou pendrive)'; $f.ShowNewFolderButton=$true; $w=New-Object System.Windows.Forms.Form; $w.TopMost=$true; if($f.ShowDialog($w) -eq 'OK'){ $f.SelectedPath }";
+    const script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; Add-Type -AssemblyName System.Windows.Forms; $f=New-Object System.Windows.Forms.FolderBrowserDialog; $f.Description='Escolha onde guardar as cópias do PlacaCheco (outro disco ou pendrive)'; $f.ShowNewFolderButton=$true; $w=New-Object System.Windows.Forms.Form; $w.TopMost=$true; if($f.ShowDialog($w) -eq 'OK'){ $f.SelectedPath }";
     const p = spawn('powershell.exe', ['-NoProfile', '-STA', '-ExecutionPolicy', 'Bypass', '-Command', script], { windowsHide: true });
     let out = '';
     p.stdout.on('data', (d) => { out += d.toString('utf8'); });
@@ -606,7 +607,7 @@ function validarPasta(p) {
   if (!pasta) return { pasta: '' };
   if (!path.isAbsolute(pasta)) return { erro: 'Escolha uma pasta completa (por exemplo E:\\Backups).' };
   const dentro = path.resolve(pasta).toLowerCase(), dados = path.resolve(DATA).toLowerCase();
-  if (dentro === dados || dentro.startsWith(dados + path.sep)) return { erro: 'Escolha uma pasta fora da pasta de dados do CRM (de preferência outro disco ou um pendrive).' };
+  if (dentro === dados || dentro.startsWith(dados + path.sep)) return { erro: 'Escolha uma pasta fora da pasta de dados do PlacaCheco (de preferência outro disco ou um pendrive).' };
   try {
     const alvo = path.join(pasta, BK.SUBPASTA_EXTERNA);
     fs.mkdirSync(alvo, { recursive: true });
@@ -622,7 +623,7 @@ function criarCodigoLocal() {
   const codigo = S.novoCodigo().slice(0, 9);
   codigoLocal = { codigo, ate: Date.now() + 15 * 60000 };
   const arq = path.join(DATA, 'RECUPERAR-SENHA.txt');
-  fs.writeFileSync(arq, `CRM Placas Kanban - código para criar uma senha nova\r\n\r\nCódigo: ${codigo}\r\n\r\nVale por 15 minutos e só uma vez. Digite este código na tela "Esqueci a senha" do CRM.\r\nSe não foi você que pediu, pode apagar este arquivo.\r\n`);
+  fs.writeFileSync(arq, `PlacaCheco - código para criar uma senha nova\r\n\r\nCódigo: ${codigo}\r\n\r\nVale por 15 minutos e só uma vez. Digite este código na tela "Esqueci a senha" do PlacaCheco.\r\nSe não foi você que pediu, pode apagar este arquivo.\r\n`);
   if (!TESTE) { try { spawn('notepad.exe', [arq], { detached: true, stdio: 'ignore', windowsHide: false }).unref(); } catch {} }
   return arq;
 }
@@ -655,7 +656,7 @@ function arquivoDaTela(p) {
   return fs.existsSync(arquivo) ? { arquivo, tipo: TIPOS_TELA[m[2]] } : null;
 }
 const HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`]);
-const CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' http://ipc.localhost; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 function json(res, codigo, corpo) {
   res.writeHead(codigo, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(corpo));
@@ -746,7 +747,7 @@ const servidor = http.createServer(async (req, res) => {
     if (req.method === 'GET' && p === '/api/versao') return json(res, 200, { versao: process.env.CRM_VERSAO || 'dev' });
     if (req.method === 'GET' && p === '/api/sessao') return json(res, 200, sessaoPublica(auth));
 
-    if (p.startsWith('/api/') && estado !== 'local') return json(res, 409, { erro: 'O CRM ainda está abrindo. Tente de novo em instantes.' });
+    if (p.startsWith('/api/') && estado !== 'local') return json(res, 409, { erro: 'O PlacaCheco ainda está abrindo. Tente de novo em instantes.' });
 
     /* Senha */
     if (req.method === 'POST' && p === '/api/senha/criar') {
@@ -782,7 +783,7 @@ const servidor = http.createServer(async (req, res) => {
       const arq = criarCodigoLocal();
       return json(res, 200, { ok: true, arquivo: arq });
     }
-    if (p.startsWith('/api/') && !auth) return json(res, 401, { erro: 'Digite a senha do CRM.' });
+    if (p.startsWith('/api/') && !auth) return json(res, 401, { erro: 'Digite a senha do PlacaCheco.' });
 
     if (req.method === 'POST' && p === '/api/sair') {
       sessoesUi.delete(hashTok(tokenDe(req))); anotar('saiu');
@@ -1010,7 +1011,7 @@ const servidor = http.createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/api/backup') {
       const buf = await gzip(JSON.stringify(B.exportar(db, meta('empresa'))));
       anotar('backup_baixado');
-      res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Length': buf.length, 'Content-Disposition': `attachment; filename="backup-crm-placas-kanban-${horaCarimbo()}.json.gz"`, 'Cache-Control': 'no-store' });
+      res.writeHead(200, { 'Content-Type': 'application/gzip', 'Content-Length': buf.length, 'Content-Disposition': `attachment; filename="backup-placacheco-${horaCarimbo()}.json.gz"`, 'Cache-Control': 'no-store' });
       return res.end(buf);
     }
     // Restaurar: arquivo enviado pela tela (.db = troca tudo pela cópia; .json.gz antigo = junta) ou uma cópia da lista.
@@ -1059,13 +1060,30 @@ const servidor = http.createServer(async (req, res) => {
 });
 
 servidor.on('error', (e) => {
-  if (e.code === 'EADDRINUSE') console.log(`A porta ${PORT} já está em uso (o CRM Placas Kanban já está aberto?).`);
+  if (e.code === 'EADDRINUSE') console.log(`A porta ${PORT} já está em uso (o PlacaCheco ou o programa antigo, CRM Placas Kanban, já está aberto?).`);
   else console.error(e.message);
   process.exit(1);
 });
+// Já com a porta na mão (a mesma do programa antigo, que assim não consegue abrir no meio da cópia): na primeira
+// vez, traz os dados do CRM Placas Kanban. Se falhar, sai sem criar banco vazio, para tentar de novo depois.
+function trazerDadosAntigos() {
+  const antiga = process.env.CRM_DATA_ANTIGA;
+  if (!antiga || !M.precisaCopiar(antiga, DATA)) return;
+  process.stdout.write('CRM-COPIANDO\n');
+  try {
+    const info = M.copiarDados(antiga, DATA);
+    console.log('Dados do programa antigo copiados:', info);
+    process.stdout.write('CRM-COPIADO\n');
+  } catch (e) {
+    console.error('Copiar os dados antigos:', e);
+    process.stdout.write(`CRM-ERRO-COPIA ${String(e?.message || e).replace(/\s+/g, ' ')}\n`);
+    process.exit(1);
+  }
+}
 servidor.listen(PORT, '127.0.0.1', () => {
+  trazerDadosAntigos();
   try { iniciar(); } catch (e) { console.error('Ao iniciar:', e); process.exit(1); }
-  console.log(`CRM Placas Kanban aberto em http://localhost:${PORT}`);
+  console.log(`PlacaCheco aberto em http://localhost:${PORT}`);
   process.stdout.write(`CRM-PRONTO ${PORT}\n`); // o programa da janela espera esta linha
 });
 // Antes de fechar, grava o que ficou na fila.

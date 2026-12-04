@@ -1,4 +1,4 @@
-// CRM Placas Kanban: quadro de pedidos (placas), formulário, senha e backup.
+// PlacaCheco: quadro de pedidos (placas), formulário, senha e backup.
 // A aba Conversas fica em conversas.js e usa window.ControlePlacas para falar com esta tela.
 (function () {
   'use strict';
@@ -649,7 +649,7 @@
     if (t === 'copiar-codigo') { copyText(pt.codigo, 'Código copiado.'); return; }
     if (t === 'imprimir-codigo') {
       var w = window.open('', '_blank', 'width=480,height=360');
-      if (w) { w.document.write('<title>CRM Placas Kanban</title><body style="font-family:sans-serif;padding:24px"><h2>CRM Placas Kanban: código de recuperação</h2><p style="font-size:28px;font-family:monospace;letter-spacing:2px">' + esc(pt.codigo) + '</p><p>Guarde este papel. Ele cria uma senha nova se você esquecer a sua.</p></body>'); w.document.close(); w.print(); }
+      if (w) { w.document.write('<title>PlacaCheco</title><body style="font-family:sans-serif;padding:24px"><h2>PlacaCheco: código de recuperação</h2><p style="font-size:28px;font-family:monospace;letter-spacing:2px">' + esc(pt.codigo) + '</p><p>Guarde este papel. Ele cria uma senha nova se você esquecer a sua.</p></body>'); w.document.close(); w.print(); }
       else toast('Não consegui abrir a impressão. Anote o código à mão.');
       return;
     }
@@ -726,7 +726,7 @@
   function tamanhoTxt(n) { return n >= 1048576 ? (n / 1048576).toFixed(1).replace('.', ',') + ' MB' : Math.max(1, Math.round(n / 1024)) + ' KB'; }
   function bkErro(msg) { $('bk-erro').textContent = msg || ''; $('bk-erro').hidden = !msg; }
   function qtdPedidos(o) { return Number(o && (o.pedidos != null ? o.pedidos : o.placas)) || 0; }
-  var NOMES_BK = { automatico: 'Automática', manual: 'Feita à mão', antes: 'Antes de restaurar', antigo: 'Versão antiga', outro: 'Outra' };
+  var NOMES_BK = { automatico: 'Automática', manual: 'Feita à mão', antes: 'Antes de restaurar', atualizacao: 'Antes de atualizar', antigo: 'Versão antiga', outro: 'Outra' };
   function bkDesenhar(i) {
     bk.pasta = i.pasta;
     $('bk-pasta').textContent = i.pasta || '';
@@ -741,7 +741,7 @@
     $('bk-status').innerHTML = st;
     $('bk-status').className = 'bk-status' + (i.erroExterno || !i.ultimo ? ' alerta' : '');
     $('bk-lista').innerHTML = (i.arquivos || []).filter(function (a) { return a.formato === 'db' || a.tipo === 'antigo'; }).slice(0, 12).map(function (a) {
-      return '<li><span>' + fmtDataHora(a.ts) + ' <span class="small">· ' + esc(NOMES_BK[a.tipo] || 'Cópia') + (a.onde === 'externa' ? ' · pasta externa' : '') + ' · ' + tamanhoTxt(a.tamanho) + '</span></span>' +
+      return '<li><span>' + fmtDataHora(a.ts) + ' <span class="small">· ' + esc(NOMES_BK[a.tipo] || 'Cópia') + (a.onde.indexOf('externa') === 0 ? ' · pasta externa' : '') + ' · ' + tamanhoTxt(a.tamanho) + '</span></span>' +
         '<button class="link" type="button" data-bk-restaurar="' + esc(a.nome) + '" data-onde="' + esc(a.onde) + '">Restaurar…</button></li>';
     }).join('') || '<li class="small">A primeira cópia é feita um minuto depois de abrir o programa.</li>';
   }
@@ -793,7 +793,7 @@
     var b = this; b.disabled = true; bkErro('');
     fetch('/api/backup', { method: 'POST' }).then(function (r) {
       if (!r.ok) throw r;
-      var nome = (/filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '') || [])[1] || 'backup-crm-placas-kanban.json.gz';
+      var nome = (/filename="([^"]+)"/.exec(r.headers.get('Content-Disposition') || '') || [])[1] || 'backup-placacheco.json.gz';
       return r.blob().then(function (blob) {
         var a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = nome;
         document.body.appendChild(a); a.click(); a.remove();

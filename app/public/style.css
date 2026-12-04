@@ -1,4 +1,4 @@
-/* CRM Placas Kanban: tema glass (estilo iOS/macOS, igual ao GoatCord). Claro e escuro. */
+/* PlacaCheco: tema glass (estilo iOS/macOS, igual ao GoatCord). Claro e escuro. */
 /* O vidro é feito na própria página: fundo "aurora" fixo e painéis translúcidos.
    Blur (backdrop-filter) só nas superfícies grandes e paradas (menu, barra, diálogos, aviso);
    os cartões do quadro não usam blur para o arrastar continuar leve. */

@@ -8,11 +8,15 @@ import { lerMeta, gravarMeta } from './banco.mjs';
 
 export const MANTER_AUTOMATICOS = 14;
 // Nomes próprios: um pendrive usado também pelo CRM Placas nunca mistura (nem gira) as cópias dos dois.
-export const SUBPASTA_EXTERNA = 'CRM Placas Kanban backup';
-const RE_AUTO = /^crm-placas-kanban-auto-\d{4}-\d{2}-\d{2}_\d{6}\.db$/;
+export const SUBPASTA_EXTERNA = 'PlacaCheco backup';
+// O programa chamava-se "CRM Placas Kanban": as cópias feitas naquela época continuam na lista e restauráveis.
+const SUBPASTA_ANTIGA = 'CRM Placas Kanban backup';
+const PREFIXO = '(?:placacheco|crm-placas-kanban)';
+const RE_AUTO = /^placacheco-auto-\d{4}-\d{2}-\d{2}_\d{6}\.db$/;
 
 export function pastaPadrao(DATA) { return path.join(DATA, 'backups'); }
 export function pastaExterna(db) { const p = lerMeta(db, 'backup_pasta', ''); return p ? path.join(p, SUBPASTA_EXTERNA) : ''; }
+function pastaAntiga(db) { const p = lerMeta(db, 'backup_pasta', ''); return p ? path.join(p, SUBPASTA_ANTIGA) : ''; }
 
 function carimbo(d = new Date()) {
   const p = (n) => String(n).padStart(2, '0');
@@ -51,13 +55,13 @@ function espelharMidia(origem, destino) {
   return { n };
 }
 
-// tipo: 'auto' | 'manual' | 'antes-de-restaurar'. Devolve { arquivo, externo, erroExterno }.
+// tipo: 'auto' | 'manual' | 'antes-de-restaurar' | 'antes-de-atualizar'. Devolve { arquivo, externo, erroExterno }.
 export function fazerBackup(db, DATA, tipo = 'auto', { soPadrao = false } = {}) {
-  const nome = `crm-placas-kanban-${tipo}-${carimbo()}.db`;
+  const nome = `placacheco-${tipo}-${carimbo()}.db`;
   const arquivo = copiarPara(db, pastaPadrao(DATA), nome);
   if (tipo === 'auto') girar(pastaPadrao(DATA));
   const agora = new Date().toISOString();
-  if (tipo !== 'antes-de-restaurar') gravarMeta(db, 'backup_ultimo', agora);
+  if (!tipo.startsWith('antes-de-')) gravarMeta(db, 'backup_ultimo', agora);
   let externo = '', erroExterno = '';
   const ext = soPadrao ? '' : pastaExterna(db);
   if (ext) {
@@ -89,18 +93,19 @@ export function listar(db, DATA) {
         if (!/\.(db|json\.gz|json)$/i.test(n)) continue;
         const st = fs.statSync(path.join(pasta, n));
         if (!st.isFile()) continue;
-        const tipo = /^crm-placas-kanban-auto-/.test(n) ? 'automatico' : /^crm-placas-kanban-manual-/.test(n) ? 'manual' : /^crm-placas-kanban-antes-de-restaurar-/.test(n) ? 'antes' : 'outro';
+        const e = (t) => new RegExp(`^${PREFIXO}-${t}-`).test(n);
+        const tipo = e('auto') ? 'automatico' : e('manual') ? 'manual' : e('antes-de-restaurar') ? 'antes' : e('antes-de-atualizar') ? 'atualizacao' : 'outro';
         saida.push({ nome: n, onde, tipo, formato: n.endsWith('.db') ? 'db' : 'json', ts: st.mtimeMs, tamanho: st.size });
       }
     } catch {}
   };
   ler(pastaPadrao(DATA), 'padrao');
   const ext = pastaExterna(db);
-  if (ext) ler(ext, 'externa');
+  if (ext) { ler(ext, 'externa'); ler(pastaAntiga(db), 'externa-antiga'); }
   return saida.sort((a, b) => b.ts - a.ts);
 }
 export function caminhoDaLista(db, DATA, onde, nome) {
-  const pasta = onde === 'externa' ? pastaExterna(db) : pastaPadrao(DATA);
+  const pasta = onde === 'externa' ? pastaExterna(db) : onde === 'externa-antiga' ? pastaAntiga(db) : pastaPadrao(DATA);
   if (!pasta || path.basename(String(nome || '')) !== nome || !/\.(db|json\.gz|json)$/i.test(nome)) return '';
   const arq = path.join(pasta, nome);
   return fs.existsSync(arq) ? arq : '';
@@ -111,14 +116,14 @@ export function conferirArquivoDb(arquivo) {
   let c;
   try {
     const cab = Buffer.alloc(16); const fd = fs.openSync(arquivo, 'r'); try { fs.readSync(fd, cab, 0, 16, 0); } finally { fs.closeSync(fd); }
-    if (cab.toString('latin1') !== 'SQLite format 3\u0000') return { erro: 'Este arquivo não é uma cópia do CRM Placas Kanban.' };
+    if (cab.toString('latin1') !== 'SQLite format 3\u0000') return { erro: 'Este arquivo não é uma cópia do PlacaCheco.' };
     c = new DatabaseSync(arquivo, { readOnly: true });
     const ok = Object.values(c.prepare('PRAGMA integrity_check').get())[0];
     if (ok !== 'ok') return { erro: 'Esta cópia está danificada e não pode ser usada.' };
     const tem = (t) => !!c.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
-    if (!['meta', 'placas', 'chats', 'mensagens'].every(tem)) return { erro: 'Este arquivo não é uma cópia desta versão do CRM Placas Kanban.' };
+    if (!['meta', 'placas', 'chats', 'mensagens'].every(tem)) return { erro: 'Este arquivo não é uma cópia desta versão do PlacaCheco.' };
     const meta = (k) => c.prepare('SELECT valor FROM meta WHERE chave = ?').get(k)?.valor || '';
-    if (meta('modo') !== 'local') return { erro: 'Este arquivo não é uma cópia desta versão do CRM Placas Kanban.' };
+    if (meta('modo') !== 'local') return { erro: 'Este arquivo não é uma cópia desta versão do PlacaCheco.' };
     const n = (t) => c.prepare(`SELECT COUNT(*) AS n FROM ${t}`).get().n;
     // Cópia vinda do CRM Placas (sem pedidos) é aceita: na restauração os pedidos atuais são mantidos.
     const temPedidos = tem('pedidos');
@@ -133,7 +138,7 @@ export function lerArquivoBackup(buf) {
   try {
     const txt = buf[0] === 0x1f && buf[1] === 0x8b ? zlib.gunzipSync(buf).toString('utf8') : buf.toString('utf8');
     const b = JSON.parse(txt);
-    if (b?.formato !== 'crm-placas-backup' || !Array.isArray(b.placas)) return { erro: 'Este arquivo não é um backup do CRM Placas Kanban.' };
+    if (b?.formato !== 'crm-placas-backup' || !Array.isArray(b.placas)) return { erro: 'Este arquivo não é um backup do PlacaCheco.' };
     return { b };
   } catch { return { erro: 'Não consegui ler este arquivo de backup.' }; }
 }

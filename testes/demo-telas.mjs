@@ -1,4 +1,4 @@
-// Abre o CRM numa porta e pasta de TESTE, sem WhatsApp e com pedidos fictícios, para conferir as telas.
+// Abre o PlacaCheco numa porta e pasta de TESTE, sem WhatsApp e com pedidos fictícios, para conferir as telas.
 // Uso: app\node.exe testes\demo-telas.mjs [pasta] [porta]   (a senha é criada na própria tela)
 import fs from 'node:fs';
 import path from 'node:path';

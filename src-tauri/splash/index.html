@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pt-BR"><head><meta charset="utf-8"><title>CRM Placas Kanban</title>
+<html lang="pt-BR"><head><meta charset="utf-8"><title>PlacaCheco</title>
 <style>
   * { box-sizing: border-box; }
   html { background: #0b0d1a; }
@@ -20,9 +20,10 @@
   <button type="button" data-janela="minimize" title="Minimizar" aria-label="Minimizar"><i style="background:#febc2e"></i></button>
   <button type="button" data-janela="toggle_maximize" title="Maximizar" aria-label="Maximizar ou restaurar"><i style="background:#28c840"></i></button>
 </div>
-<main><h1>CRM Placas Kanban</h1><p id="texto">Abrindo…</p></main>
+<main><h1>PlacaCheco</h1><p id="texto">Abrindo…</p></main>
 <script>
-function mostrarErro(t) { document.getElementById('texto').textContent = t; }
+function mostrarTexto(t) { document.getElementById('texto').textContent = t; }
+function mostrarErro(t) { mostrarTexto(t); }
 // A janela não tem moldura: esta barra deixa fechar e mover mesmo enquanto abre ou se der erro.
 (function () {
   var T = window.__TAURI_INTERNALS__, barra = document.getElementById('barra');
