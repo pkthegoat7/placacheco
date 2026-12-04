@@ -43,6 +43,42 @@ export const SCHEMA = `
   CREATE INDEX IF NOT EXISTS pedidos_coluna ON pedidos (coluna, ordem);
   CREATE TABLE IF NOT EXISTS revendas (chave TEXT PRIMARY KEY, nome TEXT NOT NULL, telefone TEXT NOT NULL DEFAULT '', atualizado_em TEXT NOT NULL);
 `;
+// Colunas e tabelas novas entram só por acréscimo: o banco antigo continua inteiro e o programa antigo ainda o lê.
+const COLUNAS_NOVAS = {
+  chats: ['fixada INTEGER NOT NULL DEFAULT 0', 'silenciada_ate INTEGER NOT NULL DEFAULT 0', 'marcada_nao_lida INTEGER NOT NULL DEFAULT 0'],
+  mensagens: ["autor TEXT NOT NULL DEFAULT ''", "autor_nome TEXT NOT NULL DEFAULT ''", 'status INTEGER', 'citada TEXT', 'extra TEXT', 'crua TEXT',
+    'editada INTEGER NOT NULL DEFAULT 0', 'apagada INTEGER NOT NULL DEFAULT 0', 'oculta INTEGER NOT NULL DEFAULT 0', 'encaminhada INTEGER NOT NULL DEFAULT 0']
+};
+const ESQUEMA_REACOES = `CREATE TABLE IF NOT EXISTS reacoes (
+  jid TEXT NOT NULL, id TEXT NOT NULL, autor TEXT NOT NULL DEFAULT '', emoji TEXT NOT NULL, ts INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (jid, id, autor));`;
+const nomeColuna = (def) => def.split(' ')[0];
+function migrar(db) {
+  transacao(db, () => {
+    for (const [tabela, colunas] of Object.entries(COLUNAS_NOVAS)) {
+      const tem = new Set(db.prepare(`PRAGMA table_info(${tabela})`).all().map((c) => c.name));
+      for (const def of colunas) if (!tem.has(nomeColuna(def))) db.exec(`ALTER TABLE ${tabela} ADD COLUMN ${def}`);
+    }
+    db.exec(ESQUEMA_REACOES);
+  });
+}
+const CAMPOS_CHAT = ['jid', 'nome', 'telefone', 'ultima_ts', 'ultima_txt', 'ultima_cliente_ts', 'nao_lidas', 'arquivada', 'fixada', 'silenciada_ate', 'marcada_nao_lida'];
+const CAMPOS_MSG = ['jid', 'id', 'de_mim', 'ts', 'texto', 'midia_tipo', 'midia', ...COLUNAS_NOVAS.mensagens.map(nomeColuna)];
+// Valor de uma coluna vinda de fora (arquivo de cópia ou lote da fila), com o padrão quando falta.
+const PADRAO_MSG = { midia_tipo: null, midia: null, autor: '', autor_nome: '', status: null, citada: null, extra: null, crua: null, editada: 0, apagada: 0, oculta: 0, encaminhada: 0 };
+function valoresMsg(m) {
+  return CAMPOS_MSG.map((c) => {
+    if (c === 'jid' || c === 'id') return m[c];
+    if (c === 'de_mim') return m.de_mim ? 1 : 0;
+    if (c === 'ts') return Math.trunc(Number(m.ts) || 0);
+    if (c === 'texto') return String(m.texto ?? '');
+    const v = m[c] ?? PADRAO_MSG[c];
+    return typeof v === 'boolean' ? (v ? 1 : 0) : v;
+  });
+}
+const inserirMsg = (db) => db.prepare(`INSERT OR IGNORE INTO mensagens (${CAMPOS_MSG.join(', ')}) VALUES (${CAMPOS_MSG.map(() => '?').join(', ')})`);
+// Busca sem ligar para acentos e maiúsculas.
+export const semAcento = (t) => String(t ?? '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+
 export const TABELAS_DADOS = ['placas', 'chats', 'mensagens', 'atividades', 'pedidos', 'revendas'];
 export const COLUNAS_PEDIDO = ['id', 'placa', 'revenda', 'telefone', 'restricao', 'custo', 'pago', 'repasse', 'coluna', 'jid', 'obs', 'ordem', 'criado_em', 'atualizado_em', 'concluido_em', 'excluido_em'];
 
@@ -51,7 +87,9 @@ export function abrir(arquivo, opcoes = {}) {
   if (!opcoes.readOnly) {
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
     db.exec(SCHEMA);
+    migrar(db);
   }
+  db.function('semacento', { deterministic: true }, semAcento);
   return db;
 }
 
@@ -204,15 +242,16 @@ export function registrarMensagens(db, p) {
       setNome.run(novoNome(c, ch.nome), c.jid);
     }
 
-    const insMsg = db.prepare('INSERT OR IGNORE INTO mensagens (jid, id, de_mim, ts, texto, midia_tipo, midia) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const insMsg = inserirMsg(db);
     const novas = [], vistas = new Set();
     for (const m of lista('msgs')) {
       if (typeof m.jid !== 'string' || typeof m.id !== 'string' || m.texto == null || m.ts == null || !Number.isFinite(Number(m.ts))) throw new Error('mensagem inválida');
       const k = m.jid + '\u0000' + m.id;
       if (vistas.has(k)) continue; // a mesma mensagem duas vezes no mesmo lote conta uma vez só
       vistas.add(k);
-      const r = insMsg.run(m.jid, m.id, m.de_mim ? 1 : 0, Math.trunc(Number(m.ts)), String(m.texto), m.midia_tipo ?? null, m.midia ?? null);
+      const r = insMsg.run(...valoresMsg(m));
       if (r.changes) novas.push(m);
+      else if (m.status != null) mudarStatus(db, m.jid, m.id, m.status);
     }
     const porChat = new Map();
     for (const n of novas) {
@@ -235,7 +274,7 @@ export function registrarMensagens(db, p) {
     const data = db.prepare('UPDATE chats SET ultima_ts = ? WHERE jid = ? AND ? > ultima_ts');
     for (const t of lista('datas')) if (typeof t.jid === 'string' && t.ts != null) { const ts = Math.trunc(Number(t.ts)); data.run(ts, t.jid, ts); }
 
-    return novas.map((n) => ({ jid: n.jid, id: n.id, de_mim: !!n.de_mim, ts: Math.trunc(Number(n.ts)), texto: n.texto, notificar: n.notificar ?? null }));
+    return novas.map((n) => ({ jid: n.jid, id: n.id, de_mim: !!n.de_mim, ts: Math.trunc(Number(n.ts)), texto: n.texto, autor: n.autor || '', autor_nome: n.autor_nome || '', notificar: n.notificar ?? null }));
   });
 }
 
@@ -246,8 +285,13 @@ export function moverChat(db, de, para, telefone) {
     db.prepare(`INSERT INTO chats (jid, telefone) VALUES (?, ?) ON CONFLICT(jid) DO UPDATE SET
       telefone = CASE WHEN excluded.telefone <> '' THEN excluded.telefone ELSE chats.telefone END`).run(para, telefone ?? '');
     if (velho && de !== para) {
-      db.prepare('INSERT OR IGNORE INTO mensagens (jid, id, de_mim, ts, texto, midia_tipo, midia) SELECT ?, id, de_mim, ts, texto, midia_tipo, midia FROM mensagens WHERE jid = ?').run(para, de);
+      const resto = CAMPOS_MSG.slice(1).join(', ');
+      db.prepare(`INSERT OR IGNORE INTO mensagens (jid, ${resto}) SELECT ?, ${resto} FROM mensagens WHERE jid = ?`).run(para, de);
       db.prepare('DELETE FROM mensagens WHERE jid = ?').run(de);
+      db.prepare('UPDATE OR IGNORE reacoes SET jid = ? WHERE jid = ?').run(para, de);
+      db.prepare('DELETE FROM reacoes WHERE jid = ?').run(de);
+      db.prepare('UPDATE chats SET fixada = MAX(fixada, ?), marcada_nao_lida = MAX(marcada_nao_lida, ?), silenciada_ate = CASE WHEN silenciada_ate = 0 THEN ? ELSE silenciada_ate END WHERE jid = ?')
+        .run(velho.fixada, velho.marcada_nao_lida, velho.silenciada_ate, para);
       db.prepare(`UPDATE chats SET
           nome = CASE WHEN nome = '' THEN ? ELSE nome END,
           nao_lidas = nao_lidas + ?,
@@ -264,15 +308,65 @@ export function moverChat(db, de, para, telefone) {
   });
 }
 
-export function editarMensagem(db, jid, id, texto) { db.prepare('UPDATE mensagens SET texto = ? WHERE jid = ? AND id = ?').run(String(texto), jid, id); }
+// O resumo da conversa acompanha a última mensagem visível (depois de editar ou apagar).
+function refazerResumo(db, jid) {
+  const u = db.prepare('SELECT texto FROM mensagens WHERE jid = ? AND oculta = 0 ORDER BY ts DESC, rowid DESC LIMIT 1').get(jid);
+  db.prepare('UPDATE chats SET ultima_txt = ? WHERE jid = ?').run(u ? esquerda(u.texto, 120) : '', jid);
+}
+// Edição ou "apagar para todos". Quem não é o autor não altera a mensagem dos outros.
+export function editarMensagem(db, jid, id, texto, { apagada = false, deMim, autor = '' } = {}) {
+  const m = db.prepare('SELECT de_mim, autor, midia_tipo, apagada FROM mensagens WHERE jid = ? AND id = ?').get(jid, id);
+  if (!m || m.apagada) return false;
+  if (deMim !== undefined && !!m.de_mim !== !!deMim) return false;
+  if (!apagada && autor && m.autor && m.autor !== autor) return false;
+  let novo = String(texto);
+  const prefixo = { imagem: '[Foto]', video: '[Vídeo]', documento: '[Documento]' }[m.midia_tipo];
+  if (!apagada && prefixo && !novo.startsWith(prefixo)) novo = (prefixo + ' ' + novo).trim();
+  db.prepare('UPDATE mensagens SET texto = ?, editada = CASE WHEN ? THEN editada ELSE 1 END, apagada = ? WHERE jid = ? AND id = ?').run(novo, apagada ? 1 : 0, apagada ? 1 : 0, jid, id);
+  if (apagada) db.prepare('DELETE FROM reacoes WHERE jid = ? AND id = ?').run(jid, id);
+  refazerResumo(db, jid);
+  return true;
+}
+// "Apagar para mim": some da tela, mas continua guardada no banco e nas cópias.
+export function ocultarMensagem(db, jid, id) {
+  const r = db.prepare('UPDATE mensagens SET oculta = 1 WHERE jid = ? AND id = ?').run(jid, id);
+  if (r.changes) refazerResumo(db, jid);
+  return !!r.changes;
+}
+// O status só avança (enviada, entregue, lida); "falhou" (0) só vale enquanto não saiu.
+export function mudarStatus(db, jid, id, status) {
+  const n = Math.trunc(Number(status));
+  if (!Number.isInteger(n) || n < 0 || n > 5) return false;
+  return !!db.prepare('UPDATE mensagens SET status = ? WHERE jid = ? AND id = ? AND de_mim = 1 AND (status IS NULL OR status < ? OR (? = 0 AND status <= 1))').run(n, jid, id, n, n).changes;
+}
+export function reagir(db, { jid, id, autor = '', emoji = '', ts = 0 }) {
+  if (!emoji) db.prepare('DELETE FROM reacoes WHERE jid = ? AND id = ? AND autor = ?').run(jid, id, autor);
+  else db.prepare('INSERT INTO reacoes (jid, id, autor, emoji, ts) VALUES (?, ?, ?, ?, ?) ON CONFLICT(jid, id, autor) DO UPDATE SET emoji = excluded.emoji, ts = excluded.ts').run(jid, id, autor, String(emoji).slice(0, 16), Math.trunc(ts) || 0);
+}
+// Fixada, silenciada, arquivada, não lida (feitas aqui ou no celular). Só muda o que veio.
+export function mudarChat(db, jid, d) {
+  for (const k of ['fixada', 'silenciada_ate', 'arquivada', 'marcada_nao_lida', 'nao_lidas']) {
+    if (d[k] === undefined || d[k] === null) continue;
+    db.prepare(`UPDATE chats SET ${k} = ? WHERE jid = ?`).run(Math.trunc(Number(d[k])) || 0, jid);
+  }
+}
 
 export function listaChats(db) {
-  return db.prepare('SELECT jid, nome, telefone, ultima_ts, ultima_txt, ultima_cliente_ts, nao_lidas, arquivada FROM chats WHERE ultima_ts > 0 ORDER BY ultima_ts DESC LIMIT 2000').all()
-    .map((c) => ({ ...c, arquivada: !!c.arquivada }));
+  const ultima = db.prepare('SELECT id, de_mim, status, midia_tipo, autor, autor_nome FROM mensagens WHERE jid = ? AND oculta = 0 ORDER BY ts DESC, rowid DESC LIMIT 1');
+  return db.prepare(`SELECT ${CAMPOS_CHAT.join(', ')} FROM chats WHERE ultima_ts > 0 ORDER BY fixada > 0 DESC, ultima_ts DESC LIMIT 2000`).all()
+    .map((c) => ({ ...c, arquivada: !!c.arquivada, marcada_nao_lida: !!c.marcada_nao_lida, ultima: ultima.get(c.jid) || null }));
 }
 export function listaMensagens(db, jid) {
-  return db.prepare('SELECT id, de_mim, ts, texto, midia_tipo FROM mensagens WHERE jid = ? ORDER BY ts DESC LIMIT 2000').all(jid).reverse()
-    .map((m) => ({ ...m, de_mim: m.de_mim ? 1 : 0 }));
+  return db.prepare(`SELECT id, de_mim, ts, texto, midia_tipo, autor, autor_nome, status, citada, extra, editada, apagada, encaminhada
+    FROM mensagens WHERE jid = ? AND oculta = 0 ORDER BY ts DESC LIMIT 2000`).all(jid).reverse();
+}
+export function reacoesDe(db, jid) { return db.prepare('SELECT id, autor, emoji FROM reacoes WHERE jid = ? ORDER BY ts, rowid').all(jid); }
+export function buscar(db, q, { jid = '', antes = 0 } = {}) {
+  const onde = ['m.oculta = 0', 'm.apagada = 0', 'instr(semacento(m.texto), ?) > 0'], args = [semAcento(q)];
+  if (jid) { onde.push('m.jid = ?'); args.push(jid); }
+  if (antes > 0) { onde.push('m.ts < ?'); args.push(antes); }
+  return db.prepare(`SELECT m.jid, COALESCE(NULLIF(c.nome, ''), c.telefone, '') AS nome, m.id, m.de_mim, m.ts, m.texto
+    FROM mensagens m LEFT JOIN chats c ON c.jid = m.jid WHERE ${onde.join(' AND ')} ORDER BY m.ts DESC LIMIT 100`).all(...args).map((r) => ({ ...r }));
 }
 
 export function contagens(db) {
@@ -286,8 +380,9 @@ export function exportar(db, empresa) {
   return {
     formato: 'crm-placas-backup', versao: 1, empresa: empresa || '', exportado_em: agora(),
     placas: db.prepare('SELECT id, doc, atualizado_em FROM placas ORDER BY id').all().map((r) => ({ id: r.id, doc: JSON.parse(r.doc), atualizado_em: r.atualizado_em })),
-    chats: db.prepare('SELECT jid, nome, telefone, ultima_ts, ultima_txt, ultima_cliente_ts, nao_lidas, arquivada FROM chats ORDER BY jid').all().map((c) => ({ ...c, arquivada: !!c.arquivada })),
-    mensagens: db.prepare('SELECT jid, id, de_mim, ts, texto, midia_tipo, midia FROM mensagens ORDER BY jid, id').all().map((m) => ({ ...m, de_mim: !!m.de_mim })),
+    chats: db.prepare(`SELECT ${CAMPOS_CHAT.join(', ')} FROM chats ORDER BY jid`).all().map((c) => ({ ...c, arquivada: !!c.arquivada })),
+    mensagens: db.prepare(`SELECT ${CAMPOS_MSG.join(', ')} FROM mensagens ORDER BY jid, id`).all().map((m) => ({ ...m, de_mim: !!m.de_mim })),
+    reacoes: db.prepare('SELECT jid, id, autor, emoji, ts FROM reacoes ORDER BY jid, id, autor').all().map((r) => ({ ...r })),
     ...exportarPedidos(db)
   };
 }
@@ -332,15 +427,21 @@ export function juntarBackup(db, b) {
       return { id: r.id, doc: r.doc, atualizado_em: r.atualizado_em || agora() };
     });
     for (let i = 0; i < placas.length; i += 500) gravarPlacas(db, placas.slice(i, i + 500));
-    const insC = db.prepare('INSERT OR IGNORE INTO chats (jid, nome, telefone, ultima_ts, ultima_txt, ultima_cliente_ts, nao_lidas, arquivada) VALUES (?, ?, ?, ?, ?, ?, ?, ?)');
+    const insC = db.prepare(`INSERT OR IGNORE INTO chats (${CAMPOS_CHAT.join(', ')}) VALUES (${CAMPOS_CHAT.map(() => '?').join(', ')})`);
     for (const c of b.chats || []) {
       if (!c || typeof c.jid !== 'string') throw new Error('conversa inválida no arquivo');
-      insC.run(c.jid, c.nome ?? '', c.telefone ?? '', Number(c.ultima_ts) || 0, c.ultima_txt ?? '', Number(c.ultima_cliente_ts) || 0, Number(c.nao_lidas) || 0, c.arquivada ? 1 : 0);
+      insC.run(c.jid, c.nome ?? '', c.telefone ?? '', Number(c.ultima_ts) || 0, c.ultima_txt ?? '', Number(c.ultima_cliente_ts) || 0, Number(c.nao_lidas) || 0, c.arquivada ? 1 : 0,
+        Number(c.fixada) || 0, Number(c.silenciada_ate) || 0, c.marcada_nao_lida ? 1 : 0);
     }
-    const insM = db.prepare('INSERT OR IGNORE INTO mensagens (jid, id, de_mim, ts, texto, midia_tipo, midia) VALUES (?, ?, ?, ?, ?, ?, ?)');
+    const insM = inserirMsg(db);
     for (const m of b.mensagens || []) {
       if (!m || typeof m.jid !== 'string' || typeof m.id !== 'string') throw new Error('mensagem inválida no arquivo');
-      insM.run(m.jid, m.id, m.de_mim ? 1 : 0, Number(m.ts) || 0, String(m.texto ?? ''), m.midia_tipo ?? null, m.midia ?? null);
+      insM.run(...valoresMsg(m));
+    }
+    const insR = db.prepare('INSERT OR IGNORE INTO reacoes (jid, id, autor, emoji, ts) VALUES (?, ?, ?, ?, ?)');
+    for (const r of b.reacoes || []) {
+      if (!r || typeof r.jid !== 'string' || typeof r.id !== 'string' || typeof r.emoji !== 'string') throw new Error('reação inválida no arquivo');
+      insR.run(r.jid, r.id, r.autor ?? '', r.emoji, Number(r.ts) || 0);
     }
     juntarPedidos(db, b.pedidos || [], b.revendas || []);
   });
@@ -351,7 +452,11 @@ export function aplicarItem(db, tipo, d, extras = {}) {
   if (tipo === 'reg') return { novas: registrarMensagens(db, d) };
   if (tipo === 'log') { anotar(db, d.acao, d.alvo || '', d.detalhes || {}, extras.quem); return {}; }
   if (tipo === 'mover') { moverChat(db, d.de, d.para, d.telefone || ''); return {}; }
-  if (tipo === 'editar') { editarMensagem(db, d.jid, d.id, d.texto); return {}; }
+  if (tipo === 'editar') { editarMensagem(db, d.jid, d.id, d.texto, d); return {}; }
+  if (tipo === 'ocultar') { ocultarMensagem(db, d.jid, d.id); return {}; }
+  if (tipo === 'status') return { mudou: mudarStatus(db, d.jid, d.id, d.status) };
+  if (tipo === 'reacao') { reagir(db, d); return {}; }
+  if (tipo === 'chat') { mudarChat(db, d.jid, d); return {}; }
   if (tipo === 'placas') return { feitas: cadastrarPlacasAuto(db, d.docs) };
   if (tipo === 'consulta') { for (const id of d.ids || []) marcarConsulta(db, id, d); return {}; }
   throw new Error('tipo de item desconhecido: ' + tipo);

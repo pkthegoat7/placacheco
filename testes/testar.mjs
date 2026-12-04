@@ -1,4 +1,4 @@
-// Testes do PlacaCheco (só dados fictícios). Rodar:  app\node.exe --test testes\testar.mjs
+// Testes do PlacaCheco (só dados fictícios). Rodar:  app\node.exe --test testes\testar.mjs testes\whatsapp.mjs
 // Usam pastas temporárias, sem WhatsApp; nunca tocam a pasta de dados real.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';

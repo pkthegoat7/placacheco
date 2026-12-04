@@ -38,7 +38,7 @@ Push-Location $raiz
 try {
   if (-not (Test-Path 'node_modules\@tauri-apps\cli')) { Invoke-Passo 'ferramenta do Tauri' { npm ci --no-audit --no-fund } }
 
-  Invoke-Passo 'testes' { & $node --disable-warning=ExperimentalWarning --test testes\testar.mjs }
+  Invoke-Passo 'testes' { & $node --disable-warning=ExperimentalWarning --test testes\testar.mjs testes\whatsapp.mjs }
 
   # O que vai dentro do instalador: so o programa. Nunca dados, sessao ou configuracao.
   Write-Host '== recursos'

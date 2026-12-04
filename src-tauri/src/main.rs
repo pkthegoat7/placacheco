@@ -222,8 +222,20 @@ fn interno(url: &Url) -> bool {
         _ => false,
     }
 }
+// Para ligar, a conversa abre no WhatsApp oficial do computador. Só exatamente whatsapp://send?phone=DIGITOS:
+// nenhum outro comando, texto ou parâmetro passa para o programa de fora.
+fn conversa_whatsapp(url: &Url) -> bool {
+    url.scheme() == "whatsapp"
+        && url.host_str() == Some("send")
+        && matches!(url.path(), "" | "/")
+        && url.fragment().is_none()
+        && url
+            .query()
+            .and_then(|q| q.strip_prefix("phone="))
+            .is_some_and(|n| (8..=15).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+}
 fn abrir_fora(url: &Url) {
-    if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") {
+    if matches!(url.scheme(), "http" | "https" | "mailto" | "tel") || conversa_whatsapp(url) {
         let _ = tauri_plugin_opener::open_url(url.as_str(), None::<&str>);
     }
 }
@@ -347,4 +359,26 @@ fn main() {
                 encerrar_servidor(app);
             }
         });
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn so_o_link_de_conversa_do_whatsapp_sai() {
+        let passa = |u: &str| conversa_whatsapp(&Url::parse(u).expect("endereço"));
+        assert!(passa("whatsapp://send?phone=5531999990000"));
+        for ruim in [
+            "whatsapp://send?phone=5531999990000&text=oi",
+            "whatsapp://send?phone=%2B5531999990000",
+            "whatsapp://send?phone=123",
+            "whatsapp://send/x?phone=5531999990000",
+            "whatsapp://call?phone=5531999990000",
+            "whatsapp://send",
+            "file://send?phone=5531999990000",
+        ] {
+            assert!(!passa(ruim), "{ruim}");
+        }
+    }
 }

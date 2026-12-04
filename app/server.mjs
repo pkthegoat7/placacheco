@@ -9,9 +9,9 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { pipeline } from 'node:stream/promises';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import makeWASocket, {
-  Browsers, BufferJSON, DisconnectReason, downloadMediaMessage, fetchLatestBaileysVersion, getContentType, normalizeMessageContent, proto, useMultiFileAuthState
+  Browsers, BufferJSON, DisconnectReason, WAMessageStatus, downloadMediaMessage, fetchLatestBaileysVersion, getContentType, normalizeMessageContent, proto, useMultiFileAuthState
 } from 'baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
@@ -20,6 +20,8 @@ import * as P from './pedidos.mjs';
 import * as BK from './backup.mjs';
 import * as S from './seguranca.mjs';
 import * as M from './migrar.mjs';
+import { detalhesDa, midiaDa, numero, textoDa } from './mensagem.mjs';
+import { criarRotas } from './rotas-whatsapp.mjs';
 import './public/detecta-placa.js';
 
 const gzip = promisify(zlib.gzip);
@@ -124,6 +126,8 @@ function salvarDestino(d, chave = chaveLogin()) {
   fs.writeFileSync(temp, JSON.stringify(t)); fs.renameSync(temp, ARQ_DESP);
 }
 function jidDeGrupo(jid) { return /^[\d-]+@g\.us$/.test(jid || ''); }
+const jidConversa = (jid) => jidDePessoa(jid) || jidDeGrupo(jid); // status e canais ficam de fora
+const semAparelho = (jid) => String(jid || '').replace(/:\d+@/, '@');
 function destinoValido(d) {
   const jid = String(d?.jid || '');
   if (!jidDePessoa(jid) && !jidDeGrupo(jid)) return null;
@@ -171,7 +175,9 @@ function esvaziarFila() {
         const r = B.transacao(db, () => { const r = B.aplicarItem(db, l.tipo, d, { quem: quem() }); db.prepare('DELETE FROM fila WHERE seq = ?').run(l.seq); return r; });
         falhasItem.delete(l.seq); seqs = [];
         if (l.tipo === 'mover') { avisarMensagens([]); avisarPlacas(); avisar('pedidos'); }
-        else if (l.tipo === 'editar') avisarMensagens([d.jid]);
+        else if (l.tipo === 'editar' || l.tipo === 'ocultar' || l.tipo === 'reacao') avisarMensagens([d.jid]);
+        else if (l.tipo === 'status') { if (r.mudou) { avisar('status', { jid: d.jid, id: d.id, status: d.status }); avisarMensagens([d.jid]); } }
+        else if (l.tipo === 'chat') avisarMensagens([]); // sem a conversa na lista: a tela não a marca como lida por isso
         else if (l.tipo === 'consulta') avisarPlacas();
         else if (l.tipo === 'placas' && r.feitas?.length) { avisarPlacas(); avisar('placa-auto', { placas: r.feitas }); }
         continue;
@@ -195,7 +201,11 @@ function esvaziarFila() {
       seqs = [];
       const jidsLote = [...new Set([...lote.chats.map((c) => c.jid), ...lote.msgs.map((m) => m.jid)])];
       if (jidsLote.length) avisarMensagens(jidsLote);
-      if (novas.length) cadastrarPlacas(novas.filter((n) => n.notificar && !n.de_mim));
+      if (novas.length) {
+        const chegaram = novas.filter((n) => n.notificar && !n.de_mim);
+        avisarNovas(chegaram);
+        cadastrarPlacas(chegaram.filter((n) => jidDePessoa(n.jid))); // placas escritas em grupos não entram sozinhas
+      }
     }
     umPorVez = false; falhasSeguidas = 0;
   } catch (e) {
@@ -247,31 +257,6 @@ let sock = null, tentativas = 0, geracao = 0;
 function setWa(mudanca) { Object.assign(wa, mudanca); avisar('whatsapp', wa); }
 function jidDePessoa(jid) { return /@(s\.whatsapp\.net|lid)$/.test(jid || ''); }
 function telefoneDe(jid) { return jid && jid.endsWith('@s.whatsapp.net') ? '+' + jid.split('@')[0].split(':')[0] : ''; }
-function numero(ts) { return typeof ts === 'object' && ts ? ts.toNumber() : Number(ts || 0); }
-function textoDa(mensagem) {
-  const m = normalizeMessageContent(mensagem);
-  if (!m) return null;
-  switch (getContentType(m)) {
-    case 'conversation': return m.conversation || '';
-    case 'extendedTextMessage': return m.extendedTextMessage?.text || '';
-    case 'imageMessage': return m.imageMessage?.caption ? '[Foto] ' + m.imageMessage.caption : '[Foto]';
-    case 'videoMessage': return m.videoMessage?.caption ? '[Vídeo] ' + m.videoMessage.caption : '[Vídeo]';
-    case 'documentMessage': return '[Documento] ' + (m.documentMessage?.caption || m.documentMessage?.fileName || '');
-    case 'audioMessage': return '[Áudio]';
-    case 'stickerMessage': return '[Figurinha]';
-    case 'contactMessage': return '[Contato] ' + (m.contactMessage?.displayName || '');
-    case 'locationMessage': return '[Localização]';
-    default: return null; // avisos internos do WhatsApp, como reações e confirmações
-  }
-}
-const TIPOS_MIDIA = { imageMessage: 'imagem', videoMessage: 'video', audioMessage: 'audio', stickerMessage: 'figurinha', documentMessage: 'documento' };
-function midiaDa(msg) {
-  const m = normalizeMessageContent(msg.message);
-  if (!m) return null;
-  const chave = getContentType(m), tipo = TIPOS_MIDIA[chave];
-  if (!tipo || !m[chave]?.mediaKey) return null;
-  return { tipo, dados: JSON.stringify({ key: msg.key, message: msg.message }, BufferJSON.replacer) };
-}
 function arquivoMidia(jid, id) { return path.join(MIDIA, crypto.createHash('sha256').update(jid + '|' + id).digest('hex')); }
 function midiaSalva(jid, id) {
   const r = db.prepare('SELECT midia FROM mensagens WHERE jid = ? AND id = ?').get(jid, id);
@@ -303,12 +288,6 @@ function infoMidia(salvo) {
   return { mime: String(c.mimetype || '').split(';')[0].trim().toLowerCase(), nome: c.fileName || '' };
 }
 function abreNaTela(mime) { return /^(image\/(jpeg|png|webp|gif)|audio\/[a-z0-9.+-]+|video\/[a-z0-9.+-]+)$/.test(mime); }
-function montarEnvio(buf, mime, nome, legenda) {
-  const extra = legenda ? { caption: legenda } : {};
-  if (/^image\/(jpeg|png|webp)$/.test(mime)) return { image: buf, mimetype: mime, ...extra };
-  if (mime === 'video/mp4') return { video: buf, mimetype: mime, ...extra };
-  return { document: buf, mimetype: mime || 'application/octet-stream', fileName: nome || 'arquivo', ...extra };
-}
 function pnLimpo(pn) { const d = /^(\d+)[:@]/.exec(pn || ''); return d ? d[1] + '@s.whatsapp.net' : ''; }
 // O WhatsApp identifica a mesma pessoa por um código interno (lid) ou pelo telefone. Cada conversa fica sob um só.
 function canonico(jid, banco = db) {
@@ -352,45 +331,132 @@ function docsDePlacas(novas, banco = db) {
   return docs;
 }
 function cadastrarPlacas(novas) { const docs = docsDePlacas(novas); if (docs.length) enfileirar('placas', { docs }); }
+function souEu(jid) { const j = semAparelho(jid); return !!j && [sock?.user?.id, sock?.user?.lid].some((x) => x && semAparelho(x) === j); }
 function converterMensagem(msg, notificar) {
   const k = msg.key;
   if (!k?.id || !k.remoteJid) return null;
   if (k.remoteJid.endsWith('@lid') && k.remoteJidAlt?.endsWith('@s.whatsapp.net')) mapear(k.remoteJid, k.remoteJidAlt);
   if (k.remoteJid.endsWith('@s.whatsapp.net') && k.remoteJidAlt?.endsWith('@lid')) mapear(k.remoteJidAlt, k.remoteJid);
   const jid = canonico(k.remoteJid);
-  if (!jidDePessoa(jid)) return null; // grupos, status e canais ficam de fora
+  if (!jidConversa(jid)) return null;
   const texto = textoDa(msg.message);
   if (texto === null) return null;
-  if (!k.fromMe && msg.pushName) salvaContato(jid, msg.pushName, 0);
-  const midia = midiaDa(msg);
-  return { jid, msg: { jid, id: k.id, de_mim: !!k.fromMe, ts: numero(msg.messageTimestamp) || Math.floor(Date.now() / 1000), texto, midia_tipo: midia?.tipo || null, midia: midia?.dados || null, notificar: !!notificar } };
+  const grupo = jidDeGrupo(jid);
+  const autor = grupo && !k.fromMe ? semAparelho(k.participant || msg.participant) : '';
+  if (autor.endsWith('@lid') && k.participantAlt?.endsWith('@s.whatsapp.net')) mapear(autor, k.participantAlt);
+  if (autor.endsWith('@s.whatsapp.net') && k.participantAlt?.endsWith('@lid')) mapear(k.participantAlt, autor);
+  if (!k.fromMe && msg.pushName && (!grupo || jidDePessoa(autor))) salvaContato(grupo ? canonico(autor) : jid, msg.pushName, 0);
+  if (grupo && notificar) buscarNomeGrupo(jid); // no histórico o nome já vem junto; nada de rajada de consultas
+  const midia = midiaDa(msg), d = detalhesDa(msg);
+  let citada = null;
+  if (d.citada) {
+    const original = db.prepare('SELECT de_mim FROM mensagens WHERE jid = ? AND id = ?').get(jid, d.citada.id);
+    citada = JSON.stringify({ ...d.citada, de_mim: original ? !!original.de_mim : souEu(d.citada.autor) });
+  }
+  // Mensagem decodificada sem status não pode virar "falhou" (0 é o padrão do formato).
+  const status = k.fromMe && Object.hasOwn(msg, 'status') && msg.status != null ? Number(msg.status) : null;
+  return { jid, msg: {
+    jid, id: k.id, de_mim: !!k.fromMe, ts: numero(msg.messageTimestamp) || Math.floor(Date.now() / 1000), texto, midia_tipo: midia?.tipo || null, midia: midia?.dados || null,
+    autor, autor_nome: autor ? String(msg.pushName || '').slice(0, 120) : '', status: Number.isInteger(status) ? status : null,
+    citada, extra: d.extra, crua: d.crua, encaminhada: d.encaminhada, notificar: !!notificar
+  } };
 }
-// Mensagem apagada ou editada no WhatsApp: atualiza o texto guardado.
+// Mensagem apagada ou editada no WhatsApp: atualiza o texto guardado. Só quem escreveu (ou o admin que apaga) altera.
 function alteracaoDe(msg) {
   const pm = normalizeMessageContent(msg.message)?.protocolMessage;
   if (!pm?.key?.id || !msg.key?.remoteJid) return null;
   const T = proto.Message.ProtocolMessage.Type;
   const jid = canonico(msg.key.remoteJid);
-  if (!jidDePessoa(jid)) return null;
-  if (pm.type === T.REVOKE) return { jid, id: pm.key.id, texto: '[Mensagem apagada]' };
+  if (!jidConversa(jid)) return null;
+  const grupo = jidDeGrupo(jid);
+  const autor = grupo && !msg.key.fromMe ? semAparelho(msg.key.participant || msg.participant) : '';
+  const quem = { deMim: !!msg.key.fromMe, autor };
+  if (pm.type === T.REVOKE) return { jid, id: pm.key.id, texto: '[Mensagem apagada]', apagada: true, ...(grupo ? {} : quem) }; // no grupo o admin apaga a dos outros
   if (pm.type === T.MESSAGE_EDIT && pm.editedMessage) {
     const novo = textoDa(pm.editedMessage);
-    if (novo != null) return { jid, id: pm.key.id, texto: novo + ' (editada)' };
+    if (novo != null) return { jid, id: pm.key.id, texto: novo.replace(/^\[(Foto|Vídeo|Documento)\] /, ''), ...quem };
   }
   return null;
 }
+const quemReagiu = (chave) => (chave?.fromMe ? '' : canonico(semAparelho(chave?.participant || chave?.remoteJid)));
+function guardarReacao(chave, reacao, deQuem) {
+  if (!chave?.id || !chave.remoteJid || !deQuem) return;
+  const jid = canonico(semAparelho(chave.remoteJid));
+  if (jidConversa(jid)) enfileirar('reacao', { jid, id: chave.id, autor: quemReagiu(deQuem), emoji: reacao?.text || '', ts: Math.floor(Date.now() / 1000) });
+}
 function registrar(mensagens, notificar) {
-  const msgs = [];
+  const msgs = [], reacoes = [];
   for (const m of mensagens) {
     const alt = alteracaoDe(m);
     if (alt) { enfileirar('editar', alt); continue; }
-    const c = converterMensagem(m, notificar); if (c) msgs.push(c.msg);
+    const c = converterMensagem(m, notificar);
+    if (!c) continue;
+    msgs.push(c.msg);
+    for (const r of m.reactions || []) reacoes.push([{ remoteJid: c.jid, id: c.msg.id }, r]);
   }
   for (let i = 0; i < msgs.length; i += 200) {
     const parte = msgs.slice(i, i + 200);
     enfileirar('reg', { msgs: parte, chats: [...new Set(parte.map((m) => m.jid))].map((j) => chatEntrada(j)) });
   }
+  for (const [chave, r] of reacoes) guardarReacao(chave, r, r.key); // depois das mensagens, na ordem da fila
   return msgs;
+}
+const gruposPedidos = new Set();
+function guardarGrupos(grupos) {
+  const nomes = [];
+  for (const g of grupos || []) {
+    if (!jidDeGrupo(g?.id) || !g.subject) continue;
+    salvaContato(g.id, g.subject, 1); nomes.push({ jid: g.id, nome: g.subject, forte: true });
+  }
+  for (let i = 0; i < nomes.length; i += 500) enfileirar('reg', { nomes: nomes.slice(i, i + 500) });
+}
+function buscarNomeGrupo(jid) {
+  if (wa.status !== 'conectado' || !sock || gruposPedidos.has(jid) || db.prepare('SELECT 1 FROM contatos WHERE jid = ?').get(jid)) return;
+  gruposPedidos.add(jid);
+  sock.groupMetadata(jid).then((g) => guardarGrupos([g])).catch((e) => console.warn('Nome do grupo:', e?.message));
+}
+// Fixada e silenciada vêm em segundos ou milissegundos, conforme a origem; aqui sempre em milissegundos.
+const emMs = (v) => { const n = numero(v); return n < 0 ? -1 : n > 0 && n < 1e11 ? n * 1000 : n; };
+function estadoDoChat(c) {
+  const d = {};
+  if (typeof c.archived === 'boolean') d.arquivada = c.archived ? 1 : 0;
+  if (c.pinned !== undefined) d.fixada = c.pinned ? emMs(c.pinned) : 0;
+  if (c.muteEndTime !== undefined) d.silenciada_ate = c.muteEndTime ? emMs(c.muteEndTime) : 0;
+  // Contagem junto com mensagens é só o aviso de chegada; aqui interessa o "marcar como lida/não lida".
+  if (!c.messages && c.unreadCount === 0) { d.nao_lidas = 0; d.marcada_nao_lida = 0; }
+  if (!c.messages && c.unreadCount === -1) d.marcada_nao_lida = 1;
+  return Object.keys(d).length ? d : null;
+}
+function avisarNovas(novas) {
+  const recentes = novas.filter((n) => n.ts > Date.now() / 1000 - 120).slice(-5);
+  for (const n of recentes) {
+    const c = db.prepare('SELECT nome, telefone, silenciada_ate FROM chats WHERE jid = ?').get(n.jid);
+    avisar('nova', { jid: n.jid, id: n.id, nome: c?.nome || c?.telefone || '', autor_nome: n.autor ? rotas.nomeDe(n.autor, n.autor_nome) : '', texto: String(n.texto).slice(0, 200), silenciada: !!c && (c.silenciada_ate === -1 || c.silenciada_ate > Date.now()) });
+  }
+}
+/* Chamadas: só avisa a tela e permite recusar. Não há voz nem vídeo aqui. */
+const chamadas = new Map();
+const ESTADOS_CHAMADA = { offer: 'tocando', accept: 'atendida', reject: 'recusada', timeout: 'perdida', terminate: 'encerrada' };
+function avisarChamadas(lista) {
+  for (const c of lista || []) {
+    const estadoChamada = ESTADOS_CHAMADA[c.status];
+    if (!estadoChamada || !c.id || (c.offline && c.status === 'offer')) continue;
+    if (c.status === 'offer') { chamadas.set(c.id, c.from); if (chamadas.size > 50) chamadas.delete(chamadas.keys().next().value); }
+    else chamadas.delete(c.id);
+    const jid = canonico(semAparelho(c.isGroup && c.groupJid ? c.groupJid : c.chatId || c.from));
+    const telefone = telefoneDe(pnLimpo(c.callerPn)) || telefoneDoChat(jid);
+    avisar('chamada', { id: c.id, jid, nome: rotas.nomeDe(jid) || telefone, telefone, video: !!c.isVideo, grupo: !!c.isGroup, estado: estadoChamada });
+  }
+}
+const ESTADOS_PRESENCA = { composing: 'digitando', recording: 'gravando', available: 'online', unavailable: 'offline' };
+function avisarPresenca({ id, presences }) {
+  const jid = canonico(semAparelho(id));
+  if (!jidConversa(jid)) return;
+  for (const [quemJid, p] of Object.entries(presences || {})) {
+    const estadoPresenca = ESTADOS_PRESENCA[p?.lastKnownPresence];
+    const autor = canonico(semAparelho(quemJid));
+    if (estadoPresenca) avisar('presenca', { jid, autor, nome: rotas.nomeDe(autor), estado: estadoPresenca, visto_ts: Number(p.lastSeen) || 0 });
+  }
 }
 function guardarContatos(contatos) {
   const nomes = [];
@@ -438,13 +504,27 @@ async function conectar() {
   if (minha !== geracao) return;
   sock = makeWASocket({
     auth: state, ...(version ? { version } : {}),
+    getMessage: async (chave) => mensagemParaReenvio(chave),
     browser: Browsers.windows('PlacaCheco'),
     logger: pino({ level: 'silent' }),
     markOnlineOnConnect: false, // o celular continua recebendo notificações
     syncFullHistory: true,
     shouldSyncHistoryMessage: () => true
   });
-  const este = sock;
+  ligarEventos(sock, minha, saveCreds);
+}
+// O WhatsApp pede de novo uma mensagem minha quando o outro lado não conseguiu abrir.
+function mensagemParaReenvio(chave) {
+  const r = db?.prepare('SELECT texto, midia, crua, midia_tipo FROM mensagens WHERE jid = ? AND id = ? AND de_mim = 1 AND apagada = 0').get(canonico(semAparelho(chave?.remoteJid)), chave?.id || '');
+  if (!r) return undefined;
+  const guardada = r.midia || r.crua;
+  return guardada ? proto.Message.fromObject(JSON.parse(guardada, BufferJSON.reviver).message) : r.midia_tipo ? undefined : proto.Message.fromObject({ conversation: r.texto });
+}
+function ligarEventos(este, minha, saveCreds) {
+  const ouvir = (nome, rotulo, fn) => este.ev.on(nome, (dados) => {
+    if (minha !== geracao) return;
+    try { fn(dados); } catch (e) { console.error(rotulo + ':', e?.message); }
+  });
   este.ev.on('creds.update', saveCreds);
   este.ev.on('connection.update', async (u) => {
     if (minha !== geracao) return;
@@ -454,6 +534,8 @@ async function conectar() {
       setWa({ status: 'conectado', qr: null, numero: telefoneDe((este.user?.id || '').replace(/:\d+@/, '@')) });
       anotar('whatsapp_conectado', wa.numero);
       preencherTelefones(este);
+      gruposPedidos.clear();
+      Promise.resolve(este.groupFetchAllParticipating?.()).then((g) => { if (minha === geracao) guardarGrupos(Object.values(g || {})); }).catch((e) => console.warn('Grupos:', e?.message));
     }
     if (u.connection === 'close') {
       const codigo = u.lastDisconnect?.error?.output?.statusCode;
@@ -490,13 +572,19 @@ async function conectar() {
       const lista = [];
       for (const c of chats || []) {
         const jid = canonico(c.id);
-        if (!jidDePessoa(jid)) continue;
-        lista.push({ chat: chatEntrada(jid), ts: numero(c.conversationTimestamp || c.lastMessageRecvTimestamp) });
+        if (!jidConversa(jid)) continue;
+        if (jidDeGrupo(jid) && c.name) salvaContato(jid, c.name, 1);
+        const marcas = {}; // fixada, silenciada e arquivada no celular
+        if (c.pinned) marcas.fixada = emMs(c.pinned);
+        if (c.muteEndTime && numero(c.muteEndTime)) marcas.silenciada_ate = emMs(c.muteEndTime);
+        if (c.archived) marcas.arquivada = 1;
+        lista.push({ chat: chatEntrada(jid), ts: numero(c.conversationTimestamp || c.lastMessageRecvTimestamp), marcas });
       }
       for (let i = 0; i < lista.length; i += 500) {
         const parte = lista.slice(i, i + 500);
         enfileirar('reg', { chats: parte.map((x) => x.chat), datas: parte.filter((x) => x.ts).map((x) => ({ jid: x.chat.jid, ts: x.ts })) });
       }
+      for (const x of lista) if (Object.keys(x.marcas).length) enfileirar('chat', { jid: x.chat.jid, ...x.marcas });
       registrar(messages || [], false);
       if (progress != null) marcarSync(progress >= 100 ? null : Math.round(progress));
       else if (wa.sync != null) marcarSync(wa.sync);
@@ -505,6 +593,43 @@ async function conectar() {
   este.ev.on('messaging-history.status', (s) => { if (s?.status === 'complete') marcarSync(null); });
   este.ev.on('contacts.upsert', guardarContatos);
   este.ev.on('contacts.update', guardarContatos);
+  ouvir('contacts.update', 'Foto do contato', (lista) => {
+    for (const c of lista || []) if (c.id && c.imgUrl !== undefined) rotas.esquecerFoto(canonico(c.id));
+  });
+  ouvir('messages.update', 'Status das mensagens', (lista) => {
+    for (const { key, update } of lista || []) {
+      if (!key?.fromMe || !key.id || typeof update?.status !== 'number') continue;
+      enfileirar('status', { jid: canonico(semAparelho(key.remoteJid)), id: key.id, status: update.status });
+    }
+  });
+  // Em grupos, a confirmação vem de cada pessoa.
+  ouvir('message-receipt.update', 'Confirmações do grupo', (lista) => {
+    for (const { key, receipt } of lista || []) {
+      const status = receipt?.readTimestamp ? WAMessageStatus.READ : receipt?.receiptTimestamp ? WAMessageStatus.DELIVERY_ACK : 0;
+      if (status && key?.id && key.fromMe) enfileirar('status', { jid: key.remoteJid, id: key.id, status });
+    }
+  });
+  ouvir('messages.reaction', 'Reações', (lista) => { for (const r of lista || []) guardarReacao(r.key, r.reaction, r.reaction?.key); });
+  // "Apagar para mim" feito no celular: some daqui da tela, mas continua guardada.
+  ouvir('messages.delete', 'Apagadas no celular', (d) => {
+    for (const k of d?.keys || []) if (k.id && k.remoteJid) enfileirar('ocultar', { jid: canonico(k.remoteJid), id: k.id });
+  });
+  ouvir('chats.update', 'Conversas', (lista) => {
+    for (const c of lista || []) {
+      const d = c.id && estadoDoChat(c);
+      if (d && jidConversa(canonico(c.id))) enfileirar('chat', { jid: canonico(c.id), ...d });
+    }
+  });
+  ouvir('groups.upsert', 'Grupos', guardarGrupos);
+  ouvir('groups.update', 'Grupos', guardarGrupos);
+  ouvir('presence.update', 'Presença', avisarPresenca);
+  ouvir('call', 'Chamadas', avisarChamadas);
+}
+// Só nos testes: um WhatsApp de mentira (testes\socket-simulado.mjs) no lugar da conexão de verdade.
+async function ligarSimulado() {
+  const modulo = await import(pathToFileURL(process.env.CRM_SOCKET_SIMULADO).href);
+  sock = modulo.default();
+  ligarEventos(sock, ++geracao, () => {});
 }
 let tReconectaWa = 0;
 function agendarConexao(ms) { clearTimeout(tReconectaWa); tReconectaWa = setTimeout(() => conectar().catch(falhaAoConectar), ms); }
@@ -525,7 +650,8 @@ function iniciar() {
   estado = 'local';
   avisar('sessao');
   agendarFlush(0);
-  conectar().catch(falhaAoConectar);
+  if (TESTE && SEM_WHATSAPP && process.env.CRM_SOCKET_SIMULADO) ligarSimulado().catch((e) => console.error('Simulado:', e));
+  else conectar().catch(falhaAoConectar);
   setTimeout(backupAutomatico, TESTE ? 1500 : 60000);
 }
 
@@ -656,7 +782,7 @@ function arquivoDaTela(p) {
   return fs.existsSync(arquivo) ? { arquivo, tipo: TIPOS_TELA[m[2]] } : null;
 }
 const HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`]);
-const CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' http://ipc.localhost; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CSP = "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; connect-src 'self' http://ipc.localhost; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 function json(res, codigo, corpo) {
   res.writeHead(codigo, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(corpo));
@@ -709,11 +835,15 @@ function servirArquivo(req, res, arquivo, info, baixar) {
 const CATEGORIAS = {
   pedidos: ['pedido_criado', 'pedido_editado', 'pedido_movido', 'pedido_excluido'],
   placas: ['placa_criada', 'placa_auto', 'placa_editada', 'placa_excluida', 'placas_importadas', 'placas_atualizadas', 'placas_excluidas', 'consulta_enviada'],
-  conversas: ['mensagem_enviada', 'arquivo_enviado', 'conversas_arquivadas', 'conversas_desarquivadas'],
+  conversas: ['mensagem_enviada', 'arquivo_enviado', 'mensagem_editada', 'mensagem_apagada', 'conversas_arquivadas', 'conversas_desarquivadas'],
   acessos: ['entrou', 'saiu', 'whatsapp_conectado', 'whatsapp_desconectado', 'senha_criada', 'senha_trocada', 'senha_recuperada', 'codigo_recuperacao_novo'],
   dados: ['backup_baixado', 'backup_restaurado', 'backup_feito', 'pasta_backup']
 };
 function respostaSenha(res, r) { return json(res, r.espera ? 429 : 400, { erro: r.erro, espera: r.espera || 0 }); }
+const rotas = criarRotas({
+  db: () => db, sock: () => sock, wa, json, lerCorpo, lerBinario, avisar, avisarMensagens, enfileirar, esvaziarFila, registrar, anotar, nomeDoChat, canonico,
+  jidDePessoa, jidDeGrupo, telefoneDoChat, arquivoMidia, resolverTelefone, pendentesDoChat, chamadas, DATA, LIMITE_ENVIO, TESTE
+});
 
 const servidor = http.createServer(async (req, res) => {
   try {
@@ -863,67 +993,16 @@ const servidor = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
 
-    /* Conversas */
-    if (req.method === 'GET' && p === '/api/chats') return json(res, 200, B.listaChats(db));
-    if (req.method === 'GET' && p === '/api/mensagens') {
-      const jid = url.searchParams.get('jid') || '';
-      const l = B.listaMensagens(db, jid);
-      const ja = new Set(l.map((m) => m.id)), extra = pendentesDoChat(jid).filter((m) => !ja.has(m.id));
-      if (extra.length) { l.push(...extra); l.sort((a, b) => a.ts - b.ts); }
-      return json(res, 200, l);
-    }
+    /* Conversas (rotas-whatsapp.mjs) */
+    if (await rotas.atender(req, res, url)) return;
     if (req.method === 'GET' && p === '/api/midia') {
       const jid = url.searchParams.get('jid') || '', id = url.searchParams.get('id') || '';
       const salvo = midiaSalva(jid, id);
-      if (!salvo) return json(res, 404, { erro: 'Arquivo não disponível.' });
+      if (!salvo || db.prepare('SELECT 1 FROM mensagens WHERE jid = ? AND id = ? AND apagada = 1').get(jid, id)) return json(res, 404, { erro: 'Arquivo não disponível.' });
       let arquivo;
       try { arquivo = await baixarMidia(jid, id, salvo); }
       catch (e) { console.error('Mídia:', e?.message); return json(res, 502, { erro: 'Não consegui baixar o arquivo.' }); }
       return servirArquivo(req, res, arquivo, infoMidia(salvo), url.searchParams.get('baixar') === '1');
-    }
-    if (req.method === 'POST' && p === '/api/lida') {
-      db.prepare('UPDATE chats SET nao_lidas = 0 WHERE jid = ?').run(String((await lerCorpo(req)).jid || ''));
-      return json(res, 200, { ok: true });
-    }
-    if (req.method === 'POST' && p === '/api/arquivar') {
-      const { jids, arquivada } = await lerCorpo(req);
-      if (!Array.isArray(jids) || jids.length > 2000) return json(res, 400, { erro: 'Seleção inválida.' });
-      B.transacao(db, () => { const s = db.prepare('UPDATE chats SET arquivada = ? WHERE jid = ?'); for (const j of jids) s.run(arquivada ? 1 : 0, String(j)); });
-      anotar(arquivada ? 'conversas_arquivadas' : 'conversas_desarquivadas', '', { quantidade: jids.length });
-      avisarMensagens([]);
-      return json(res, 200, { ok: true });
-    }
-    if (req.method === 'POST' && p === '/api/enviar') {
-      const { jid, texto } = await lerCorpo(req);
-      const limpo = String(texto || '').trim();
-      if (!jidDePessoa(jid) || !limpo || limpo.length > 4096) return json(res, 400, { erro: 'Mensagem inválida.' });
-      if (wa.status !== 'conectado' || !sock) return json(res, 409, { erro: 'O WhatsApp não está conectado neste computador.' });
-      const enviada = await sock.sendMessage(jid, { text: limpo });
-      if (enviada) {
-        registrar([enviada], false);
-        anotar('mensagem_enviada', nomeDoChat(jid), { jid, texto: limpo.slice(0, 300) });
-        esvaziarFila();
-      }
-      return json(res, 200, { ok: true });
-    }
-    if (req.method === 'POST' && p === '/api/enviar-midia') {
-      const jid = url.searchParams.get('jid') || '';
-      const nome = path.basename(String(url.searchParams.get('nome') || '').replace(/\\/g, '/')).slice(0, 200);
-      const legenda = String(url.searchParams.get('legenda') || '').trim();
-      if (!jidDePessoa(jid) || legenda.length > 1024) return json(res, 400, { erro: 'Envio inválido. A legenda pode ter até 1024 letras.' });
-      if (wa.status !== 'conectado' || !sock) return json(res, 409, { erro: 'O WhatsApp não está conectado neste computador.' });
-      let buf;
-      try { buf = await lerBinario(req, LIMITE_ENVIO); } catch (e) { if (e.grande) return; throw e; }
-      if (!buf.length) return json(res, 400, { erro: 'O arquivo está vazio.' });
-      const mime = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
-      const enviada = await sock.sendMessage(jid, montarEnvio(buf, mime, nome, legenda));
-      if (enviada) {
-        registrar([enviada], false);
-        fs.writeFileSync(arquivoMidia(canonico(jid), enviada.key.id), buf);
-        anotar('arquivo_enviado', nomeDoChat(jid), { jid, arquivo: nome, legenda: legenda.slice(0, 300) });
-        esvaziarFila();
-      }
-      return json(res, 200, { ok: true });
     }
     /* Envio para consulta: manda a lista ao despachante (contato ou grupo) e só então muda as placas */
     if (req.method === 'GET' && p === '/api/despachante') return json(res, 200, { destino: destinoSalvo() });
@@ -951,7 +1030,7 @@ const servidor = http.createServer(async (req, res) => {
         // Daqui para baixo a mensagem já saiu: nada pode virar erro para a tela.
         const m = { ts: Date.now(), hoje: carimbo(), nome: destino.nome };
         const marcadas = [], pendentes = [], falhas = [];
-        try { if (jidDePessoa(destino.jid)) registrar([enviada], false); } catch (e) { console.error('Registrar envio:', e?.message); }
+        try { enviada.status = Math.max(Number(enviada.status) || 0, 2); registrar([enviada], false); } catch (e) { console.error('Registrar envio:', e?.message); }
         for (const id of ids) {
           if (!atuais.has(id)) continue;
           const nome = atuais.get(id).placa || id;
