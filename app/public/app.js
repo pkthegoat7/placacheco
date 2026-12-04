@@ -11,11 +11,13 @@
   var IDS_COL = COLUNAS.map(function (c) { return c.id; });
   var VIEWS = [
     { id: 'kanban', nome: 'Placas', sub: 'Arraste os cartões entre as colunas ou use as setas do cartão' },
-    { id: 'conversas', nome: 'Conversas', sub: 'WhatsApp ligado às placas' }
+    { id: 'conversas', nome: 'Conversas', sub: 'WhatsApp ligado às placas' },
+    { id: 'aparencia', nome: 'Aparência', sub: 'Tema, vidro da janela e cor de destaque' }
   ];
   var ICONS = {
     kanban: '<rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="11" rx="1.5"/><rect x="17" y="4" width="4" height="7" rx="1.5"/>',
     conversas: '<path d="M5 4.5h14A1.5 1.5 0 0 1 20.5 6v9.5A1.5 1.5 0 0 1 19 17H9.5L5 20.5V17h0A1.5 1.5 0 0 1 3.5 15.5V6A1.5 1.5 0 0 1 5 4.5z"/>',
+    aparencia: '<path d="M12 3.5a8.5 8.5 0 1 0 0 17c1.2 0 1.8-.9 1.8-1.8 0-1.3-1.1-1.6-1.1-2.7 0-.9.7-1.5 1.6-1.5h2.2a4 4 0 0 0 4-4C20.5 6.6 16.7 3.5 12 3.5z"/><circle cx="7.8" cy="11" r="1.2"/><circle cx="10.5" cy="7.3" r="1.2"/><circle cx="15" cy="7.6" r="1.2"/>',
     sol: '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
     lua: '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>',
     zap: '<path d="M4 20l1.3-4A8 8 0 1 1 8.4 19z"/><path d="M9 9.5c0 2.8 2.2 5 5 5l1-1.4-1.6-.9-.9.8c-1-.5-1.9-1.4-2.4-2.4l.8-.9-.9-1.6z"/>',
@@ -259,11 +261,12 @@
     renderNav(); renderNotice();
     var v = VIEWS.filter(function (x) { return x.id === state.view; })[0];
     $('page-title').textContent = v.nome; $('page-sub').textContent = v.sub;
-    var conv = state.view === 'conversas';
-    $('view').hidden = conv; $('wa-view').hidden = !conv; $('busca-box').hidden = conv; $('btn-csv').hidden = conv;
+    var conv = state.view === 'conversas', apar = state.view === 'aparencia';
+    $('view').hidden = conv; $('wa-view').hidden = !conv; $('busca-box').hidden = conv || apar; $('btn-csv').hidden = conv || apar;
     document.body.classList.toggle('em-conversas', conv);
     $('view').className = 'view view-' + state.view;
-    if (!conv) {
+    if (apar) { if (window.Aparencia) window.Aparencia.desenhar($('view')); }
+    else if (!conv) {
       var focoCard = document.activeElement && document.activeElement.closest && document.activeElement.closest('.kcard');
       var focoBtn = document.activeElement && document.activeElement.getAttribute && document.activeElement.getAttribute('data-act');
       var id = state.focoId || (focoCard ? focoCard.getAttribute('data-id') : null);
@@ -507,8 +510,8 @@
   $('btn-csv').addEventListener('click', exportCsv);
   $('btn-tema').addEventListener('click', function () {
     var novo = temaAtual() === 'dark' ? 'light' : 'dark';
-    document.documentElement.setAttribute('data-theme', novo);
-    try { localStorage.setItem('crm-tema', novo); } catch (e) {}
+    if (window.Aparencia) window.Aparencia.definirTema(novo);
+    else { document.documentElement.setAttribute('data-theme', novo); try { localStorage.setItem('crm-tema', novo); } catch (e) {} }
     renderNav();
   });
   $('wa-pill').addEventListener('click', function () { ir('conversas'); });
@@ -843,6 +846,7 @@
       return api.atualizar(id, dados).then(function (p) { trocarLocal(p); return p; }).catch(function (x) { if (!(x && x.status === 401)) toast((x && x.erro) || ERRO_SALVAR); throw x; });
     }
   };
+  document.addEventListener('aparencia-mudou', function () { renderNav(); });
   document.addEventListener('chats-mudou', function () {
     if (state.view !== 'conversas' && !state.arrastando) render(); else renderNav();
   });

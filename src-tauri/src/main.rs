@@ -4,6 +4,7 @@
 // "CRM Placas Kanban": na primeira abertura o servidor copia os dados antigos (app\migrar.mjs).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod aparencia;
 mod atualizar;
 
 use std::io::{BufRead, BufReader, Read};
@@ -229,8 +230,14 @@ fn abrir_fora(url: &Url) {
 
 fn criar_janela(app: &AppHandle) -> tauri::Result<WebviewWindow> {
     let ligou = Arc::new(AtomicBool::new(false));
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+    let visual = aparencia::ler(app);
+    let janela = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("PlacaCheco")
+        // Vidro (aba Aparência): só no Windows 11 a janela é transparente para o acrylic aparecer atrás da tela.
+        // Ela nasce escondida e aparece quando a primeira tela já se pintou (sem piscar em branco ou vazia).
+        .transparent(aparencia::suporta_vidro())
+        .visible(false)
+        .initialization_script(aparencia::script(&visual))
         .inner_size(1280.0, 800.0)
         .min_inner_size(900.0, 600.0)
         .center()
@@ -258,6 +265,10 @@ fn criar_janela(app: &AppHandle) -> tauri::Result<WebviewWindow> {
             }
         })
         .on_page_load(move |janela, carga| {
+            if carga.event() == PageLoadEvent::Finished && !janela.is_visible().unwrap_or(true) {
+                let _ = janela.show();
+                let _ = janela.set_focus();
+            }
             // A tela de "Abrindo…" apareceu: liga o servidor sem travar a janela.
             if carga.event() != PageLoadEvent::Finished || ligou.swap(true, Ordering::SeqCst) {
                 return;
@@ -284,7 +295,17 @@ fn criar_janela(app: &AppHandle) -> tauri::Result<WebviewWindow> {
                 atualizar::vigiar(app);
             });
         })
-        .build()
+        .build()?;
+    aparencia::aplicar(&janela, &visual);
+    // Garantia: se a primeira tela demorar a avisar que carregou, a janela aparece mesmo assim.
+    let j = janela.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(3));
+        if !j.is_visible().unwrap_or(true) {
+            let _ = j.show();
+        }
+    });
+    Ok(janela)
 }
 
 // Só aparece na abertura em que os dados foram copiados.
@@ -308,6 +329,7 @@ fn main() {
         }))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(Servidor::default())
+        .invoke_handler(tauri::generate_handler![aparencia::aparencia_salvar])
         .setup(|app| {
             criar_janela(app.handle())?;
             Ok(())

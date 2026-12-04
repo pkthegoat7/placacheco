@@ -13,7 +13,25 @@
   .barra button { display: grid; place-items: center; width: 22px; height: 26px; padding: 0; border: 0; background: none; cursor: pointer; border-radius: 6px; }
   .barra i { width: 12px; height: 12px; border-radius: 50%; border: .5px solid rgba(0, 0, 0, .3); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .25); }
   .barra button:focus-visible { outline: 2px solid #0a84ff; outline-offset: -2px; }
-</style></head>
+  /* Mesma aparência escolhida na aba Aparência (o programa conta qual é em window.__PC_JANELA). */
+  html.vidro { background: transparent; }
+  html.vidro body { background: rgba(14, 16, 26, .6); }
+  html.claro { background: #eef1f8; }
+  html.claro body { color: #1c1c1e; background: radial-gradient(1200px 800px at 80% -10%, rgba(191, 90, 242, .16), transparent 60%), radial-gradient(900px 700px at -10% 110%, rgba(10, 132, 255, .16), transparent 60%), linear-gradient(135deg, #f4f6fb 0, #eaeef7 50%, #f3f0fa 100%); }
+  html.claro.vidro { background: transparent; }
+  html.claro.vidro body { background: rgba(240, 242, 248, .65); }
+  html.claro main { border-color: rgba(60, 60, 67, .2); background: rgba(248, 249, 252, .9); box-shadow: 0 30px 80px rgba(31, 38, 64, .22), inset 0 1px 0 rgba(255, 255, 255, .8); }
+  html.claro #texto { color: #3a3a42; }
+  html.claro .barra { background: rgba(246, 247, 251, .5); border-bottom-color: rgba(60, 60, 67, .13); }
+</style>
+<script>
+(function () {
+  var J = window.__PC_JANELA, c = document.documentElement.classList;
+  if (!J) return;
+  if (J.suporta && J.estilo !== 'solido') c.add('vidro');
+  if (J.tema === 'light' || (J.tema === 'auto' && matchMedia('(prefers-color-scheme: light)').matches)) c.add('claro');
+})();
+</script></head>
 <body>
 <div class="barra" id="barra" hidden>
   <button type="button" data-janela="close" title="Fechar" aria-label="Fechar o programa"><i style="background:#ff5f57"></i></button>
