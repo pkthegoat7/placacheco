@@ -655,7 +655,7 @@ function arquivoDaTela(p) {
   return fs.existsSync(arquivo) ? { arquivo, tipo: TIPOS_TELA[m[2]] } : null;
 }
 const HOSTS = new Set([`localhost:${PORT}`, `127.0.0.1:${PORT}`]);
-const CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
+const CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; font-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'";
 function json(res, codigo, corpo) {
   res.writeHead(codigo, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(corpo));

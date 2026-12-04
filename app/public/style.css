@@ -7,7 +7,7 @@
   --st-recebida: #6d78d8; --st-consulta: #d48a0c; --st-remocao: #2a86d6; --st-removida: #169a62; --st-cancelada: #9aa3b5;
   --shadow: 0 1px 2px rgba(16, 24, 40, .05), 0 1px 3px rgba(16, 24, 40, .06);
   --shadow-lg: 0 12px 32px rgba(16, 24, 40, .16);
-  --display: "Barlow Condensed", "Arial Narrow", Arial, sans-serif;
+  --display: "Barlow Condensed", "Bahnschrift SemiCondensed", Bahnschrift, "Arial Narrow", Arial, sans-serif;
   --body: "Inter", "Segoe UI", Roboto, Arial, sans-serif;
   color-scheme: light;
 }
