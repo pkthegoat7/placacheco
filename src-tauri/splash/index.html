@@ -1,11 +1,36 @@
 <!doctype html>
 <html lang="pt-BR"><head><meta charset="utf-8"><title>CRM Placas Kanban</title>
 <style>
-  body { margin: 0; height: 100vh; display: grid; place-items: center; background: #0f172a; color: #e2e8f0; font: 16px/1.5 "Segoe UI", sans-serif; text-align: center; }
-  main { max-width: 30rem; padding: 2rem; }
-  h1 { font-size: 1.4rem; margin: 0 0 .5rem; }
-  #texto { white-space: pre-line; }
+  * { box-sizing: border-box; }
+  html { background: #0b0d1a; }
+  body { margin: 0; height: 100vh; display: grid; place-items: center; color: #f5f5f7; font: 16px/1.5 -apple-system, "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; text-align: center;
+    background: radial-gradient(1200px 800px at 80% -10%, rgba(191, 90, 242, .22), transparent 60%), radial-gradient(900px 700px at -10% 110%, rgba(10, 132, 255, .22), transparent 60%), linear-gradient(135deg, #0b0d1a 0, #0f172a 50%, #050715 100%); }
+  main { max-width: 30rem; padding: 2rem; margin: 1rem; border-radius: 18px; border: 1px solid rgba(255, 255, 255, .16); background: linear-gradient(180deg, rgba(255, 255, 255, .04), rgba(255, 255, 255, 0) 25%), rgba(28, 28, 32, .72); box-shadow: 0 30px 80px rgba(0, 0, 0, .6), inset 0 1px 0 rgba(255, 255, 255, .06); }
+  h1 { font-size: 1.4rem; margin: 0 0 .5rem; letter-spacing: -.02em; }
+  #texto { white-space: pre-line; color: rgba(235, 235, 245, .8); margin: 0; }
+  .barra { position: fixed; top: 0; left: 0; right: 0; height: 38px; display: flex; align-items: center; padding: 0 6px; border-bottom: 1px solid rgba(255, 255, 255, .08); background: rgba(20, 20, 24, .42); user-select: none; }
+  .barra[hidden] { display: none; }
+  .barra button { display: grid; place-items: center; width: 22px; height: 26px; padding: 0; border: 0; background: none; cursor: pointer; border-radius: 6px; }
+  .barra i { width: 12px; height: 12px; border-radius: 50%; border: .5px solid rgba(0, 0, 0, .3); box-shadow: inset 0 1px 0 rgba(255, 255, 255, .25); }
+  .barra button:focus-visible { outline: 2px solid #0a84ff; outline-offset: -2px; }
 </style></head>
-<body><main><h1>CRM Placas Kanban</h1><p id="texto">Abrindo…</p></main>
-<script>function mostrarErro(t) { document.getElementById('texto').textContent = t; }</script>
+<body>
+<div class="barra" id="barra" hidden>
+  <button type="button" data-janela="close" title="Fechar" aria-label="Fechar o programa"><i style="background:#ff5f57"></i></button>
+  <button type="button" data-janela="minimize" title="Minimizar" aria-label="Minimizar"><i style="background:#febc2e"></i></button>
+  <button type="button" data-janela="toggle_maximize" title="Maximizar" aria-label="Maximizar ou restaurar"><i style="background:#28c840"></i></button>
+</div>
+<main><h1>CRM Placas Kanban</h1><p id="texto">Abrindo…</p></main>
+<script>
+function mostrarErro(t) { document.getElementById('texto').textContent = t; }
+// A janela não tem moldura: esta barra deixa fechar e mover mesmo enquanto abre ou se der erro.
+(function () {
+  var T = window.__TAURI_INTERNALS__, barra = document.getElementById('barra');
+  if (!T || !T.invoke) return;
+  barra.hidden = false;
+  function janela(a) { return T.invoke('plugin:window|' + a, { label: 'main' }).catch(function () {}); }
+  barra.addEventListener('click', function (e) { var b = e.target.closest('[data-janela]'); if (b) janela(b.getAttribute('data-janela')); });
+  barra.addEventListener('mousedown', function (e) { if (e.button === 0 && !e.target.closest('button')) { e.preventDefault(); janela(e.detail === 2 ? 'toggle_maximize' : 'start_dragging'); } });
+})();
+</script>
 </body></html>

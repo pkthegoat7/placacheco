@@ -163,6 +163,10 @@ fn criar_janela(app: &AppHandle) -> tauri::Result<WebviewWindow> {
         .min_inner_size(900.0, 600.0)
         .center()
         .maximized(true)
+        // Sem moldura: a barra com os botões de fechar, minimizar e maximizar é desenhada pela tela
+        // (permissões só de janela em capabilities\janela.json). A sombra e as bordas de redimensionar continuam.
+        .decorations(false)
+        .shadow(true)
         // Sem isso o Tauri intercepta o arrastar e soltar dos cartões do quadro.
         .disable_drag_drop_handler()
         .on_navigation(|url| {
